@@ -266,6 +266,122 @@
   void ConditionalCompare(bool is_neg, bool is_64bit, Register rn, Register rm,
                            Decoder::Condition cond, uint8_t nzcv);  // implemented in .cc
 
+  // Stage sources before assigning the four implicit CMPXCHG16B operands.
+  // A renamed guest register can live in any of RBX, RCX and RDX.
+  void PushPairOperand(uint8_t reg) {
+    if (reg < 31 && gp_maintainer_.IsMapped(reg)) {
+      as_.Push(gp_maintainer_.GetMapped(reg));
+      return;
+    }
+    if (reg == 31) {
+      as_.Xorl(Assembler::rax, Assembler::rax);
+    } else {
+      as_.Movq(Assembler::rax,
+               {.base = Assembler::rbp,
+                .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.x[0]) + reg * 8)});
+    }
+    as_.Push(Assembler::rax);
+  }
+
+  void EmitAtomicPair64(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
+    using Op = Decoder::AtomicOp;
+    // RAX is outside the pool. Keep the address, then the high result, in a
+    // temp that survives both the operand setup and the register restores.
+    auto scratch = gp_allocator_.AllocTempIf([](Register reg) {
+      return reg != Assembler::rbx && reg != Assembler::rcx && reg != Assembler::rdx;
+    });
+    if (!scratch) {
+      success_ = false;
+      return;
+    }
+    as_.Movq(*scratch, base);
+    const Assembler::Operand address{.base = Assembler::rbp,
+                                     .disp = offsetof(ThreadState, cpu.reservation_address)};
+    const int32_t value = offsetof(ThreadState, cpu.reservation_value);
+    const Assembler::Operand lo{.base = Assembler::rbp, .disp = value};
+    const Assembler::Operand hi{.base = Assembler::rbp, .disp = value + 8};
+    auto* done = as_.MakeLabel();
+    if (args.op == Op::kStxp) {
+      as_.Movl(Assembler::rax, 1);
+      as_.Cmpq(*scratch, address);
+      as_.Jcc(Condition::kNotEqual, *done);
+    }
+
+    as_.Push(Assembler::rbx);
+    as_.Push(Assembler::rcx);
+    as_.Push(Assembler::rdx);
+    if (args.op == Op::kLdxp) {
+      // Comparing and exchanging zero reads the pair without changing its value.
+      as_.Xorl(Assembler::rax, Assembler::rax);
+      as_.Xorl(Assembler::rdx, Assembler::rdx);
+      as_.Xorl(Assembler::rbx, Assembler::rbx);
+      as_.Xorl(Assembler::rcx, Assembler::rcx);
+    } else {
+      if (args.op == Op::kCasp) {
+        PushPairOperand(args.rs);
+        PushPairOperand(args.rs + 1);
+      }
+      PushPairOperand(args.rt);
+      PushPairOperand(args.op == Op::kCasp ? args.rt + 1 : args.rt2);
+      as_.Pop(Assembler::rcx);
+      as_.Pop(Assembler::rbx);
+      if (args.op == Op::kCasp) {
+        as_.Pop(Assembler::rdx);
+        as_.Pop(Assembler::rax);
+      } else {
+        as_.Movq(Assembler::rax, lo);
+        as_.Movq(Assembler::rdx, hi);
+      }
+    }
+
+    auto restore = [&] {
+      as_.Pop(Assembler::rdx);
+      as_.Pop(Assembler::rcx);
+      as_.Pop(Assembler::rbx);
+    };
+    auto* recovery = as_.MakeLabel();
+    auto* complete = as_.MakeLabel();
+    as_.SetRecoveryPoint(recovery);
+    as_.LockCmpXchg16b({.base = *scratch, .disp = 0});
+    as_.Jmp(*complete);
+    as_.Bind(recovery);
+    // Restore guest mappings before the fault exit spills them.
+    restore();
+    ExitGeneratedCode(GetInsnAddr());
+    as_.Bind(complete);
+    if (args.op == Op::kStxp) {
+      as_.Setcc(Condition::kNotEqual, Assembler::rax);
+      as_.Movzxbl(Assembler::rax, Assembler::rax);
+    } else {
+      as_.Movq(*scratch, Assembler::rdx);
+    }
+    restore();
+    as_.Bind(done);
+    if (args.op == Op::kStxp) {
+      as_.Movq(address, int32_t{0});
+      if (args.rs < 31) {
+        SetRegNoRename(args.rs, Assembler::rax);
+      }
+    } else if (args.op == Op::kLdxp) {
+      as_.Movq(address, base);
+      as_.Movq(lo, Assembler::rax);
+      as_.Movq(hi, *scratch);
+      if (args.rt < 31) {
+        SetRegNoRename(args.rt, Assembler::rax);
+      }
+      if (args.rt2 < 31) {
+        SetRegNoRename(args.rt2, *scratch);
+      }
+    } else {
+      if (args.rs < 31) {
+        SetRegNoRename(args.rs, Assembler::rax);
+      }
+      if (args.rs + 1 < 31) {
+        SetRegNoRename(args.rs + 1, *scratch);
+      }
+    }
+  }
+
   // Atomics JIT
   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base) {
     // apply TBI mask before using base as memory operand.
@@ -278,7 +394,9 @@
         // Load-acquire: x86 TSO provides acquire semantics for all loads.
         Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
         if (!success()) return;
-        if (args.rt < 31) SetReg(args.rt, res);
+        if (args.rt < 31) {
+          SetRegNoRename(args.rt, res);
+        }
         break;
       }
 
@@ -349,7 +467,7 @@
           } else if (args.size == 2) {
             as_.Movl(old_val, old_val);
           }
-          SetReg(args.rs, old_val);
+          SetRegNoRename(args.rs, old_val);
         }
         break;
       }
@@ -385,7 +503,9 @@
         } else if (args.size == 1) {
           as_.Andq(new_val, static_cast<int32_t>(0xFFFF));
         }
-        if (args.rt < 31) SetReg(args.rt, new_val);
+        if (args.rt < 31) {
+          SetRegNoRename(args.rt, new_val);
+        }
         break;
       }
 
@@ -421,7 +541,9 @@
           as_.Andq(addend, static_cast<int32_t>(0xFFFF));
         }
         // addend now contains old value.
-        if (args.rt < 31) SetReg(args.rt, addend);
+        if (args.rt < 31) {
+          SetRegNoRename(args.rt, addend);
+        }
         break;
       }
 
@@ -438,7 +560,9 @@
         int32_t resv_val_off = offsetof(ThreadState, cpu.reservation_value);
         as_.Movq({.base = Assembler::rbp, .disp = resv_val_off}, res);
 
-        if (args.rt < 31) SetReg(args.rt, res);
+        if (args.rt < 31) {
+          SetRegNoRename(args.rt, res);
+        }
         break;
       }
 
@@ -498,7 +622,7 @@
           as_.Jcc(Condition::kNotEqual, *done_label);  // ZF=0 means CAS failed
           as_.Xorl(status, status);  // success: status = 0
           as_.Bind(done_label);
-          SetReg(args.rs, status);
+          SetRegNoRename(args.rs, status);
         }
 
         AssemblerBase::Label* end_label = as_.MakeLabel();
@@ -510,7 +634,7 @@
           Register fail_status = AllocTempReg();
           if (!success()) return;
           as_.Movq(fail_status, static_cast<int64_t>(1));
-          SetReg(args.rs, fail_status);
+          SetRegNoRename(args.rs, fail_status);
         }
 
         as_.Bind(end_label);
@@ -592,7 +716,7 @@
           } else if (args.size == 1) {
             as_.Andq(old_val, static_cast<int32_t>(0xFFFF));
           }
-          SetReg(args.rt, old_val);
+          SetRegNoRename(args.rt, old_val);
         }
         break;
       }
@@ -710,7 +834,7 @@
           } else if (args.size == 1) {
             as_.Andq(old_val, static_cast<int32_t>(0xFFFF));
           }
-          SetReg(args.rt, old_val);
+          SetRegNoRename(args.rt, old_val);
         }
         break;
       }
@@ -789,133 +913,17 @@
             Register old_lo = AllocTempReg();
             if (!success()) return;
             as_.Movl(old_lo, Assembler::rax);  // zero-extends to 64
-            SetReg(rs_lo, old_lo);
+            SetRegNoRename(rs_lo, old_lo);
           }
           if (rs_hi < 31) {
             Register old_hi = AllocTempReg();
             if (!success()) return;
             as_.Movq(old_hi, Assembler::rax);
             as_.Shrq(old_hi, int8_t{32});
-            SetReg(rs_hi, old_hi);
+            SetRegNoRename(rs_hi, old_hi);
           }
         } else {
-          // size=3: 64-bit pair via LOCK CMPXCHG16B.
-          //
-          // Register roles for CMPXCHG16B [mem]:
-          //   in : RDX:RAX = expected (high:low)
-          //        RCX:RBX = desired  (high:low)
-          //   out: RDX:RAX = old [mem] (always — equal case leaves them
-          //        unchanged, which equals the old value already)
-          //        ZF = 1 on success, 0 on failure
-          //
-          // CMPXCHG16B clobbers RBX/RCX/RDX, which are in the allocator
-          // pool and may hold permanent guest mappings.  We save them on
-          // the host stack and restore on both the success and the
-          // fault-recovery paths.  RAX is reserved (no guest reg maps to
-          // it) so it needs no save.
-          //
-          // Critical detail: `base` came back from ApplyTbi() (the
-          // function entry), which allocates a temp.  AllocTempReg()
-          // starts handing out RDX as the first temp, so `base` is
-          // typically RDX itself.  We MUST move it to a stable temp
-          // before clobbering RDX — otherwise the CMPXCHG16B operand's
-          // memory base ends up holding exp_hi instead of the guest
-          // address, producing a #GP from a bogus memory access.
-
-          // Allocate 5 stable temps not in {RAX, RBX, RCX, RDX}: r15, r14,
-          // r13, r12, r11 (post-ApplyTbi the first temp slot is already
-          // taken, so AllocTempReg returns r15 first here).
-          Register base_save = AllocTempReg();
-          if (!success()) return;
-          Register exp_lo = AllocTempReg();
-          if (!success()) return;
-          Register exp_hi = AllocTempReg();
-          if (!success()) return;
-          Register des_lo = AllocTempReg();
-          if (!success()) return;
-          Register des_hi = AllocTempReg();
-          if (!success()) return;
-
-          // Pin the memory base in a stable register before any clobber.
-          as_.Movq(base_save, base);
-          Assembler::Operand mem_save{.base = base_save, .disp = 0};
-
-          // Stage all four source values into temps *before* clobbering
-          // RBX/RCX/RDX, so GetReg() can still read guest values held in
-          // RBX/RCX/RDX.
-          if (rs_lo < 31) {
-            as_.Movq(exp_lo, GetReg(rs_lo));
-          } else {
-            as_.Xorl(exp_lo, exp_lo);
-          }
-          if (rs_hi < 31) {
-            as_.Movq(exp_hi, GetReg(rs_hi));
-          } else {
-            as_.Xorl(exp_hi, exp_hi);
-          }
-          if (rt_lo < 31) {
-            as_.Movq(des_lo, GetReg(rt_lo));
-          } else {
-            as_.Xorl(des_lo, des_lo);
-          }
-          if (rt_hi < 31) {
-            as_.Movq(des_hi, GetReg(rt_hi));
-          } else {
-            as_.Xorl(des_hi, des_hi);
-          }
-
-          // Save RBX/RCX/RDX on the host stack.  Order matters: we pop in
-          // reverse on restore.  These pushes never fault (host stack is
-          // always mapped), so no recovery point is needed for them.
-          as_.Push(Assembler::rbx);
-          as_.Push(Assembler::rcx);
-          as_.Push(Assembler::rdx);
-
-          // Load the CMPXCHG16B operand registers.  Sources are in temps
-          // that are NOT in {RAX, RBX, RCX, RDX}, so no read-after-write
-          // hazards here.
-          as_.Movq(Assembler::rax, exp_lo);
-          as_.Movq(Assembler::rdx, exp_hi);
-          as_.Movq(Assembler::rbx, des_lo);
-          as_.Movq(Assembler::rcx, des_hi);
-
-          AssemblerBase::Label* recovery_label = as_.MakeLabel();
-          as_.SetRecoveryPoint(recovery_label);
-          as_.LockCmpXchg16b(mem_save);
-
-          AssemblerBase::Label* cont = as_.MakeLabel();
-          as_.Jmp(*cont);
-
-          // Recovery path: the CMPXCHG16B faulted (misaligned address or
-          // bad memory).  Restore RBX/RCX/RDX so StoreMappedRegs() in
-          // ExitGeneratedCode sees correct permanent-mapping values, then
-          // bail to the interpreter at the current guest PC.
-          as_.Bind(recovery_label);
-          as_.Pop(Assembler::rdx);
-          as_.Pop(Assembler::rcx);
-          as_.Pop(Assembler::rbx);
-          ExitGeneratedCode(GetInsnAddr());
-
-          as_.Bind(cont);
-
-          // Success path.  Save the old values (currently in RAX:RDX) to
-          // the staging temps before popping RDX restores the guest
-          // mapping value.  exp_lo/exp_hi are R15/R14, not in
-          // {RAX/RBX/RCX/RDX}, so these Movqs don't interfere with the
-          // pending pops.
-          as_.Movq(exp_lo, Assembler::rax);
-          as_.Movq(exp_hi, Assembler::rdx);
-          as_.Pop(Assembler::rdx);
-          as_.Pop(Assembler::rcx);
-          as_.Pop(Assembler::rbx);
-
-          // Write old values back to Rs:Rs+1.  If a guest reg mapping
-          // happens to live in RBX/RCX/RDX, SetReg targets that physical
-          // register and overwrites the just-restored guest value.  That's
-          // the correct semantics: Rs/Rs+1 ARE getting new values from the
-          // CASP, even if the guest register happened to map there.
-          if (rs_lo < 31) SetReg(rs_lo, exp_lo);
-          if (rs_hi < 31) SetReg(rs_hi, exp_hi);
+          EmitAtomicPair64(args, base);
         }
         break;
       }
@@ -944,63 +952,17 @@
             Register lo = AllocTempReg();
             if (!success()) return;
             as_.Movl(lo, pair);  // Movl to a register zero-extends to 64.
-            SetReg(args.rt, lo);
+            SetRegNoRename(args.rt, lo);
           }
           if (args.rt2 < 31) {
             Register hi = AllocTempReg();
             if (!success()) return;
             as_.Movq(hi, pair);
             as_.Shrq(hi, int8_t{32});
-            SetReg(args.rt2, hi);
+            SetRegNoRename(args.rt2, hi);
           }
         } else if (args.size == 3) {
-          // 64-bit pair: atomic 128-bit read via LOCK CMPXCHG16B with
-          // expected==desired==0 (writes 0 only when *addr==0, i.e. a no-op) --
-          // the same trick the interpreter uses. It clobbers RAX/RBX/RCX/RDX;
-          // RBX/RCX/RDX are in the allocator pool and may hold permanent guest
-          // mappings, so save them on the host stack and pin `base` first (post-
-          // ApplyTbi `base` is typically RDX itself). RAX is reserved.
-          Register base_save = AllocTempReg();
-          if (!success()) return;
-          Register old_lo = AllocTempReg();
-          if (!success()) return;
-          Register old_hi = AllocTempReg();
-          if (!success()) return;
-          as_.Movq(base_save, base);
-          Assembler::Operand mem_save{.base = base_save, .disp = 0};
-
-          as_.Push(Assembler::rbx);
-          as_.Push(Assembler::rcx);
-          as_.Push(Assembler::rdx);
-          // expected = desired = 0 -> RDX:RAX = RCX:RBX = 0.
-          as_.Xorl(Assembler::rax, Assembler::rax);
-          as_.Xorl(Assembler::rdx, Assembler::rdx);
-          as_.Xorl(Assembler::rbx, Assembler::rbx);
-          as_.Xorl(Assembler::rcx, Assembler::rcx);
-
-          AssemblerBase::Label* recovery_label = as_.MakeLabel();
-          as_.SetRecoveryPoint(recovery_label);
-          as_.LockCmpXchg16b(mem_save);
-          AssemblerBase::Label* cont = as_.MakeLabel();
-          as_.Jmp(*cont);
-          as_.Bind(recovery_label);
-          as_.Pop(Assembler::rdx);
-          as_.Pop(Assembler::rcx);
-          as_.Pop(Assembler::rbx);
-          ExitGeneratedCode(GetInsnAddr());
-          as_.Bind(cont);
-          // Old value is in RAX:RDX. Stash to stable temps before restoring RDX.
-          as_.Movq(old_lo, Assembler::rax);
-          as_.Movq(old_hi, Assembler::rdx);
-          as_.Pop(Assembler::rdx);
-          as_.Pop(Assembler::rcx);
-          as_.Pop(Assembler::rbx);
-          // Reservation: address = base (pinned), value = full 128-bit pair.
-          as_.Movq({.base = Assembler::rbp, .disp = resv_addr_off}, base_save);
-          as_.Movq({.base = Assembler::rbp, .disp = resv_val_off}, old_lo);
-          as_.Movq({.base = Assembler::rbp, .disp = resv_val_off + 8}, old_hi);
-          if (args.rt < 31) SetReg(args.rt, old_lo);
-          if (args.rt2 < 31) SetReg(args.rt2, old_hi);
+          EmitAtomicPair64(args, base);
         } else {
           Undefined();
           return;
@@ -1064,7 +1026,7 @@
             as_.Jcc(Condition::kNotEqual, *done_label);
             as_.Xorl(status, status);
             as_.Bind(done_label);
-            SetReg(args.rs, status);
+            SetRegNoRename(args.rs, status);
           }
           AssemblerBase::Label* end_label = as_.MakeLabel();
           as_.Jmp(*end_label);
@@ -1073,81 +1035,11 @@
             Register fail_status = AllocTempReg();
             if (!success()) return;
             as_.Movq(fail_status, static_cast<int64_t>(1));
-            SetReg(args.rs, fail_status);
+            SetRegNoRename(args.rs, fail_status);
           }
           as_.Bind(end_label);
         } else if (args.size == 3) {
-          // 64-bit pair via LOCK CMPXCHG16B: expected = reservation_value
-          // (RDX:RAX), desired = Rt:Rt2 (RCX:RBX). Same register discipline as
-          // CASP size=3. Guard on reservation_address == base; on mismatch the
-          // store fails without touching memory.
-          const uint8_t rt_lo = args.rt;
-          const uint8_t rt_hi = args.rt2;
-          Register base_save = AllocTempReg();
-          if (!success()) return;
-          Register des_lo = AllocTempReg();
-          if (!success()) return;
-          Register des_hi = AllocTempReg();
-          if (!success()) return;
-          Register resv_addr = AllocTempReg();
-          if (!success()) return;
-          Register status = AllocTempReg();
-          if (!success()) return;
-
-          as_.Movq(base_save, base);
-          Assembler::Operand mem_save{.base = base_save, .disp = 0};
-          if (rt_lo < 31) {
-            as_.Movq(des_lo, GetReg(rt_lo));
-          } else {
-            as_.Xorl(des_lo, des_lo);
-          }
-          if (rt_hi < 31) {
-            as_.Movq(des_hi, GetReg(rt_hi));
-          } else {
-            as_.Xorl(des_hi, des_hi);
-          }
-          as_.Movq(resv_addr, {.base = Assembler::rbp, .disp = resv_addr_off});
-          // Clear reservation and default status to failure (1).
-          as_.Movq({.base = Assembler::rbp, .disp = resv_addr_off},
-                   static_cast<int32_t>(0));
-          as_.Movq(status, static_cast<int64_t>(1));
-
-          AssemblerBase::Label* fail_label = as_.MakeLabel();
-          as_.Cmpq(resv_addr, base_save);
-          as_.Jcc(Condition::kNotEqual, *fail_label);
-
-          as_.Push(Assembler::rbx);
-          as_.Push(Assembler::rcx);
-          as_.Push(Assembler::rdx);
-          // expected = reservation_value -> RDX:RAX; desired -> RCX:RBX.
-          as_.Movq(Assembler::rax, {.base = Assembler::rbp, .disp = resv_val_off});
-          as_.Movq(Assembler::rdx, {.base = Assembler::rbp, .disp = resv_val_off + 8});
-          as_.Movq(Assembler::rbx, des_lo);
-          as_.Movq(Assembler::rcx, des_hi);
-
-          AssemblerBase::Label* recovery_label = as_.MakeLabel();
-          as_.SetRecoveryPoint(recovery_label);
-          as_.LockCmpXchg16b(mem_save);
-          AssemblerBase::Label* cont = as_.MakeLabel();
-          as_.Jmp(*cont);
-          as_.Bind(recovery_label);
-          as_.Pop(Assembler::rdx);
-          as_.Pop(Assembler::rcx);
-          as_.Pop(Assembler::rbx);
-          ExitGeneratedCode(GetInsnAddr());
-          as_.Bind(cont);
-          // ZF = 1 on success. Compute status (0/1) before restoring RDX so the
-          // pops don't disturb the flags-derived value.
-          AssemblerBase::Label* store_ok = as_.MakeLabel();
-          as_.Jcc(Condition::kNotEqual, *store_ok);  // ZF=0 -> keep status=1
-          as_.Xorl(status, status);                  // success -> status=0
-          as_.Bind(store_ok);
-          as_.Pop(Assembler::rdx);
-          as_.Pop(Assembler::rcx);
-          as_.Pop(Assembler::rbx);
-
-          as_.Bind(fail_label);
-          if (args.rs < 31) SetReg(args.rs, status);
+          EmitAtomicPair64(args, base);
         } else {
           Undefined();
           return;

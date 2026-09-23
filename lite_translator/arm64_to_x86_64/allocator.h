@@ -21,6 +21,7 @@
 #include <optional>
 
 #include "berberis/assembler/x86_64.h"
+#include "berberis/base/checks.h"
 #include "berberis/base/dependent_false.h"
 
 namespace berberis {
@@ -144,6 +145,96 @@ class Allocator {
 
   uint32_t regs_allocated_ = 0;
   uint32_t temp_regs_allocated = 0;
+};
+
+// Guest mappings grow from the front, temps from the back. A result temp
+// can become permanent. Its predecessor stays reserved until FreeTemps().
+class GpRegAllocator {
+ public:
+  using Register = x86_64::Assembler::Register;
+  static constexpr uint32_t kReservedTempRegs = Allocator<Register>::kReservedTempRegs;
+  static constexpr uint32_t kNumRegister = std::size(kAllocatableRegisters<Register>);
+  static constexpr uint32_t kMaxPermanent = kNumRegister - kReservedTempRegs;
+
+  std::optional<Register> Alloc() {
+    if (!CanAddPermanent()) {
+      return std::nullopt;
+    }
+    for (uint32_t i = 0; i < kNumRegister; i++) {
+      if (state_[i] == kFree) {
+        state_[i] = kPermanent;
+        permanent_count_++;
+        return kAllocatableRegisters<Register>[i];
+      }
+    }
+    return std::nullopt;
+  }
+
+  std::optional<Register> AllocTemp() {
+    return AllocTempIf([](Register) { return true; });
+  }
+
+  template <typename Predicate>
+  std::optional<Register> AllocTempIf(Predicate allowed) {
+    for (uint32_t i = kNumRegister; i-- > 0;) {
+      const auto reg = kAllocatableRegisters<Register>[i];
+      if (state_[i] == kFree && allowed(reg)) {
+        state_[i] = kTemp;
+        return reg;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void FreeTemps() {
+    for (auto& state : state_) {
+      if (state == kTemp || state == kReleased) {
+        state = kFree;
+      }
+    }
+  }
+
+  [[nodiscard]] bool CanAddPermanent() const { return permanent_count_ < kMaxPermanent; }
+
+  [[nodiscard]] bool IsTemp(Register reg) const {
+    int pos = PoolPosition(reg);
+    return pos >= 0 && state_[pos] == kTemp;
+  }
+
+  // Temp -> permanent. The caller maps it to a guest register.
+  void PromoteTemp(Register reg) {
+    int pos = PoolPosition(reg);
+    CHECK_GE(pos, 0);
+    CHECK_EQ(state_[pos], kTemp);
+    CHECK(CanAddPermanent());
+    state_[pos] = kPermanent;
+    permanent_count_++;
+  }
+
+  // Permanent -> released: no longer a guest register's home, but not
+  // reusable until the end of the current instruction.
+  void Release(Register reg) {
+    int pos = PoolPosition(reg);
+    CHECK_GE(pos, 0);
+    CHECK_EQ(state_[pos], kPermanent);
+    state_[pos] = kReleased;
+    permanent_count_--;
+  }
+
+ private:
+  enum State : uint8_t { kFree, kTemp, kPermanent, kReleased };
+
+  static int PoolPosition(Register reg) {
+    for (uint32_t i = 0; i < kNumRegister; i++) {
+      if (kAllocatableRegisters<Register>[i] == reg) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+
+  State state_[kNumRegister]{};
+  uint32_t permanent_count_ = 0;
 };
 
 }  // namespace berberis

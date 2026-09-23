@@ -372,7 +372,7 @@
       else as_.Xorl(tmp, tmp);
       as_.Bind(done);
       if (args.rd < 31) {
-        SetReg(args.rd, tmp);
+        SetRegNoRename(args.rd, tmp);
       }
       return;
     }
@@ -454,7 +454,7 @@
     }
     as_.Bind(done);
     if (args.rd < 31) {
-      SetReg(args.rd, tmp);
+      SetRegNoRename(args.rd, tmp);
     }
   }
 
@@ -674,7 +674,7 @@
         as_.Movq(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
       }
       // Use SetReg to update the mapped register (not just ThreadState)
-      SetReg(args.rd, tmp);
+      SetRegNoRename(args.rd, tmp);
       return;
     }
 
@@ -702,7 +702,7 @@
       // Read upper 64 bits (offset + 8)
       as_.Movq(tmp, {.base = Assembler::rbp, .disp = vreg_offset + 8});
       // Use SetReg to update the mapped register (not just ThreadState)
-      SetReg(args.rd, tmp);
+      SetRegNoRename(args.rd, tmp);
       return;
     }
 
@@ -866,7 +866,7 @@
       if (args.rd < 31) {
         // sf=0: tmp's upper 32 bits are already zero (x86-64 writes to
         // 32-bit subregs auto-zero-extend), matching Wd-write semantics.
-        SetReg(args.rd, tmp);
+        SetRegNoRename(args.rd, tmp);
       }
       return;
     }
@@ -1011,7 +1011,7 @@
       }
       as_.Bind(done);
       if (args.rd < 31) {
-        SetReg(args.rd, tmp);
+        SetRegNoRename(args.rd, tmp);
       }
       return;
     }
@@ -1177,7 +1177,7 @@
         as_.Bind(done);
       }
       if (args.rd < 31) {
-        SetReg(args.rd, tmp);
+        SetRegNoRename(args.rd, tmp);
       }
       return;
     }
@@ -1382,7 +1382,7 @@
         as_.Bind(done);
       }
       if (args.rd < 31) {
-        SetReg(args.rd, tmp);
+        SetRegNoRename(args.rd, tmp);
       }
       return;
     }
@@ -1485,7 +1485,7 @@
         // Zero-extend low 32 of tmp into the full 64-bit guest register
         // (Wd write semantics).  Movl on x86-64 auto-zeros the upper 32.
         as_.Movl(tmp, tmp);
-        SetReg(args.rd, tmp);
+        SetRegNoRename(args.rd, tmp);
       }
       return;
     }

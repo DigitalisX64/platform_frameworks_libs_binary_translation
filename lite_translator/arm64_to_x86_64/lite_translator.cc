@@ -122,9 +122,8 @@ void LiteTranslator::Svc(uint16_t imm) {
 }
 
 void LiteTranslator::EmitRecoveryExits() {
-  // Each stub runs only after a fault, so it may use the capture-time state:
-  // the mappings it stores never change once made, and the MXCSR mirror is
-  // gated on the FP work done before the faulting access.
+  // Later instructions can rename guest registers or change the FP state.
+  // Emit each exit using the mappings and FP state captured at that instruction.
   bool fp_dirty = fp_dirty_;
   for (const auto& exit : recovery_exits_) {
     as_.Bind(exit.label);
@@ -191,7 +190,7 @@ void LiteTranslator::FpNaNGuardSources(std::initializer_list<uint8_t> srcs,
   Assembler::Label* exit = as_.MakeLabel();
   as_.Jcc(Assembler::Condition::kNotZero, *exit);
   recovery_exits_.push_back(
-      {exit, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_, /*interpret=*/true});
+      {exit, GetInsnAddr(), CaptureModifiedRegs(), fp_dirty_, /*interpret=*/true});
 }
 
 void LiteTranslator::FpNaNGuardResult(uint8_t rd, bool is_double) {
@@ -318,6 +317,9 @@ void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
   ExitRegionOrLoop(target);
   // Fall-through: continue translating if forward branch (is_region_end_reached_ not set).
   as_.Bind(cont);
+  if (is_region_end_reached_) {
+    ExitRegion(GetInsnAddr() + 4);
+  }
 }
 
 //
