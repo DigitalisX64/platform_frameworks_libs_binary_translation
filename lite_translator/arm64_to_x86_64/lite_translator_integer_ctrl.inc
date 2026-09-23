@@ -31,6 +31,21 @@
   Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit,
                      Register src, uint32_t imm) {
     Register res = AllocTempReg();
+    if (!set_flags) {
+      // One LEA computes src +/- imm into the result temp (which SetReg then
+      // adopts as the destination's home). The 32-bit form wraps and
+      // zero-extends exactly like a W-register ADD/SUB.
+      int32_t disp = is_sub ? -static_cast<int32_t>(imm) : static_cast<int32_t>(imm);
+      if (is_64bit) {
+        as_.Leaq(res, {.base = src, .disp = disp});
+      } else {
+        as_.Leal(res, {.base = src, .disp = disp});
+      }
+      if (is_64bit) {
+        TrackAddress(res, src, disp);
+      }
+      return res;
+    }
     if (is_64bit) {
       as_.Movq(res, src);
       // Always emit the op when setting flags (even imm==0) so EFLAGS are valid.
@@ -156,6 +171,9 @@
       target = pc + offset;
     }
     as_.Movq(res, target);
+    if (success()) {
+      known_addresses_[res.GetPhysicalIndex()] = target;
+    }
     return res;
   }
 
@@ -452,6 +470,9 @@
     }
     ExitRegionOrLoop(target);
     as_.Bind(cont);
+    if (is_region_end_reached_) {
+      ExitRegion(GetInsnAddr() + 4);
+    }
   }
 
   void TestAndBranch(bool is_nonzero, Register src, uint8_t bit, int32_t offset) {
@@ -478,13 +499,20 @@
     }
     ExitRegionOrLoop(target);
     as_.Bind(cont);
+    if (is_region_end_reached_) {
+      ExitRegion(GetInsnAddr() + 4);
+    }
   }
 
-  // ARM64 TBI (Top Byte Ignore): mask the top 8 bits of an
-  // address register before using it in a host x86 load/store. ARM64 ignores
-  // the top byte of pointers in load/store; x86 doesn't, so we must clear it
-  // ourselves. Returns a temp register holding (base & 0x00FFFFFFFFFFFFFF).
+  // Clear the top byte for ARM64 Top Byte Ignore before a host memory access.
+  // The result can alias the input register, so callers must treat it as read-only.
   Register ApplyTbi(Register base) {
+    if (success() && loop_head_ == nullptr) {
+      auto address = known_addresses_[base.GetPhysicalIndex()];
+      if (address && (*address >> 56) == 0) {
+        return base;
+      }
+    }
     Register tbi = AllocTempReg();
     as_.Movq(tbi, base);
     as_.Shlq(tbi, static_cast<int8_t>(8));
@@ -570,10 +598,8 @@
 
   Register AddImm(Register base, int32_t offset) {
     Register result = AllocTempReg();
-    as_.Movq(result, base);
-    if (offset != 0) {
-      as_.Addq(result, offset);
-    }
+    as_.Leaq(result, {.base = base, .disp = offset});
+    TrackAddress(result, base, offset);
     return result;
   }
 

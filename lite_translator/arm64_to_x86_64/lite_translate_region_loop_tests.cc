@@ -123,6 +123,16 @@ TEST_F(Arm64LiteLoopTest, CountedLoopRunsInRegion) {
   EXPECT_EQ(state_.cpu.x[2], 3u);
 }
 
+TEST_F(Arm64LiteLoopTest, StackPointerAndCounterKeepTheirLoopHomes) {
+  static const uint32_t code[] = {0xd10043ff, kSubsX0X0Imm1, kBack2Cond};  // sub sp, sp, #16
+  HostCode host_code = Translate(code);
+  state_.cpu.sp = 0x1000;
+  state_.cpu.x[0] = 4;
+  RunOnce(host_code, ToGuestAddr(code) + sizeof(code));
+  EXPECT_EQ(state_.cpu.sp, 0xfc0u);
+  EXPECT_EQ(state_.cpu.x[0], 0u);
+}
+
 TEST_F(Arm64LiteLoopTest, WithoutParamBackEdgeExitsRegion) {
   static const uint32_t code[] = {kAddX1X1X2, kSubsX0X0Imm1, kBack2Cond};
   HostCode host_code = Translate(code, /*allow_loops=*/false);
