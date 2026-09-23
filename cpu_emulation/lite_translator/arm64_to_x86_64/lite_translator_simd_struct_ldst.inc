@@ -112,7 +112,7 @@
         if (rn == 31) {
           SetSp(new_base);
         } else {
-          SetReg(rn, new_base);
+          SetRegNoRename(rn, new_base);
         }
       }
       return;
@@ -172,7 +172,7 @@
       if (rn == 31) {
         SetSp(new_base);
       } else {
-        SetReg(rn, new_base);
+        SetRegNoRename(rn, new_base);
       }
     }
   }
@@ -335,7 +335,7 @@
       if (args.rn == 31) {
         SetSp(new_base);
       } else {
-        SetReg(args.rn, new_base);
+        SetRegNoRename(args.rn, new_base);
       }
     }
   }

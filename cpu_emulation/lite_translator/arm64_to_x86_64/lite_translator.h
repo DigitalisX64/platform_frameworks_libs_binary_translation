@@ -17,8 +17,10 @@
 #ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
 #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
 
+#include <array>
 #include <bitset>
 #include <cstdint>
+#include <optional>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -102,7 +104,30 @@ class LiteTranslator {
     return result;
   }
 
+  // A final result can take over its guest register's mapping. Keep the
+  // previous home live through this instruction for any remaining reads.
   void SetReg(uint8_t reg, Register value) {
+    CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
+    if (!success()) {
+      return;
+    }
+    // Loop back-edges must match the register layout at the loop head.
+    if (loop_head_ == nullptr && IsRegMappingEnabled() && gp_allocator_.IsTemp(value) &&
+        (gp_maintainer_.IsMapped(reg) || gp_allocator_.CanAddPermanent())) {
+      if (gp_maintainer_.IsMapped(reg)) {
+        gp_allocator_.Release(gp_maintainer_.GetMapped(reg));
+      }
+      gp_allocator_.PromoteTemp(value);
+      gp_maintainer_.Map(reg, value);
+      gp_maintainer_.NoticeModified(reg);
+      return;
+    }
+    SetRegNoRename(reg, value);
+  }
+
+  // Helpers that reuse the result temp or write along multiple paths need
+  // the same guest mapping before and after the write.
+  void SetRegNoRename(uint8_t reg, Register value) {
     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
     // bail early if already in error state (e.g. from Undefined())
     if (!success()) return;
@@ -110,6 +135,7 @@ class LiteTranslator {
       auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
       if (success()) {
         as_.Movq(mapped_reg, value);
+        known_addresses_[mapped_reg.GetPhysicalIndex()].reset();
         gp_maintainer_.NoticeModified(reg);
         return;
       }
@@ -118,6 +144,29 @@ class LiteTranslator {
     }
     int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
     as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
+  }
+
+  // ORR Rd, ZR, Rm with zero shift. A W write clears the upper half.
+  void MoveRegister(uint8_t dst, uint8_t src, bool is_64bit) {
+    Register value = AllocTempReg();
+    if (!success()) {
+      return;
+    }
+    if (src == 31) {
+      as_.Movl(value, int32_t{0});
+    } else {
+      Register source = GetReg(src);
+      if (!success()) {
+        return;
+      }
+      if (is_64bit) {
+        as_.Movq(value, source);
+        TrackAddress(value, source, 0);
+      } else {
+        as_.Movl(value, source);
+      }
+    }
+    SetReg(dst, value);
   }
 
   Register GetSp() {
@@ -162,7 +211,7 @@ class LiteTranslator {
   // far and mirrors MXCSR if FP work happened so far: exactly what an inline
   // ExitGeneratedCode(GetInsnAddr()) at this point would emit.
   void AddRecoveryExit(AssemblerBase::Label* recovery_label) {
-    recovery_exits_.push_back({recovery_label, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_});
+    recovery_exits_.push_back({recovery_label, GetInsnAddr(), CaptureModifiedRegs(), fp_dirty_});
   }
 
   // Emits the stubs AddRecoveryExit deferred. Call once, after the region's
@@ -343,11 +392,41 @@ class LiteTranslator {
     }
   }
 
+  struct RegisterSnapshot {
+    struct Mapping {
+      uint8_t guest;
+      Register host = no_register;
+    };
+    std::array<Mapping, GpRegAllocator::kMaxPermanent> regs{};
+    unsigned count = 0;
+  };
+
+  RegisterSnapshot CaptureModifiedRegs() {
+    RegisterSnapshot snapshot;
+    if (IsRegMappingEnabled()) {
+      for (unsigned i = 0; i < kNumGuestRegs; ++i) {
+        if (gp_maintainer_.IsModified(i)) {
+          snapshot.regs[snapshot.count++] = {static_cast<uint8_t>(i), gp_maintainer_.GetMapped(i)};
+        }
+      }
+    }
+    return snapshot;
+  }
+
+  void StoreMappedRegs(const RegisterSnapshot& snapshot) {
+    for (unsigned i = 0; i < snapshot.count; ++i) {
+      const auto& mapping = snapshot.regs[i];
+      int32_t offset = offsetof(ThreadState, cpu.x[0]) + mapping.guest * 8;
+      as_.Movq({.base = Assembler::rbp, .disp = offset}, mapping.host);
+    }
+  }
+
   std::tuple<Register, bool> GetMappedRegisterOrMap(int reg) {
     if (gp_maintainer_.IsMapped(reg)) {
       return {gp_maintainer_.GetMapped(reg), false};
     }
     if (auto alloc_result = gp_allocator_.Alloc()) {
+      known_addresses_[alloc_result->GetPhysicalIndex()].reset();
       gp_maintainer_.Map(reg, alloc_result.value());
       if (loop_head_ != nullptr) {
         mapped_after_loop_head_ = true;
@@ -358,8 +437,19 @@ class LiteTranslator {
     return {Assembler::no_register, false};
   }
 
+  // Track exact PC-relative values so a carry or borrow into the top byte
+  // cannot turn a tagged address into a candidate for mask elimination.
+  void TrackAddress(Register dst, Register src, int32_t offset) {
+    if (success()) {
+      if (auto address = known_addresses_[src.GetPhysicalIndex()]) {
+        known_addresses_[dst.GetPhysicalIndex()] = *address + offset;
+      }
+    }
+  }
+
   Register AllocTempReg() {
     if (auto reg_option = gp_allocator_.AllocTemp()) {
+      known_addresses_[reg_option->GetPhysicalIndex()].reset();
       return reg_option.value();
     }
     success_ = false;
@@ -764,7 +854,9 @@ class LiteTranslator {
   bool success_;
   GuestAddr pc_;
   const GuestAddr start_pc_;
-  Allocator<Register> gp_allocator_;
+  GpRegAllocator gp_allocator_;
+  // Indexed by x86-64 GPR number. Unknown on allocation and on copied writes.
+  std::array<std::optional<GuestAddr>, 16> known_addresses_{};
   RegisterFileMaintainer<Register, kNumGuestRegs> gp_maintainer_;
   Allocator<SimdRegister> simd_allocator_;
   const LiteTranslateParams params_;
@@ -778,7 +870,7 @@ class LiteTranslator {
   struct RecoveryExit {
     AssemblerBase::Label* label;
     GuestAddr pc;
-    std::bitset<kNumGuestRegs> modified;
+    RegisterSnapshot modified;
     bool fp_dirty;
     bool interpret = false;
   };

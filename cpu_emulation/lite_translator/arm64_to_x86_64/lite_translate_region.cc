@@ -34,7 +34,10 @@ namespace berberis {
 namespace {
 
 void Finalize(LiteTranslator* translator, GuestAddr pc) {
-  translator->ExitRegion(pc);
+  // A terminal transfer already emitted its exit.
+  if (!translator->is_region_end_reached()) {
+    translator->ExitRegion(pc);
+  }
   translator->EmitRecoveryExits();
   translator->as()->Finalize();
 }

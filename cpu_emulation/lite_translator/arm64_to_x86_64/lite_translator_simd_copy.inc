@@ -67,7 +67,7 @@
           case 4: as_.Movl   (tmp, {.base = Assembler::rbp, .disp = off}); break;
           case 8: as_.Movq   (tmp, {.base = Assembler::rbp, .disp = off}); break;
         }
-        SetReg(args.rd, tmp);
+        SetRegNoRename(args.rd, tmp);
       }
       return;
     }
@@ -103,7 +103,7 @@
         } else /* esize == 4 && args.q */ {
           as_.Movsxlq(tmp, {.base = Assembler::rbp, .disp = off});
         }
-        SetReg(args.rd, tmp);
+        SetRegNoRename(args.rd, tmp);
       }
       return;
     }
