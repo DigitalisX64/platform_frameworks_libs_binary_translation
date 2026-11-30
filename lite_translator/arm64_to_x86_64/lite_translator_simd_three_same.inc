@@ -22,7 +22,7 @@
 // Methods:
 //   AdvSimdThreeSame
 
-  void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args) {
+  void AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args) {
     // JIT for common SIMD three-same ops.
     //
     // Implements MUL/MLA/MLS/ADD/SUB/AND/ORR/EOR/CMEQ at the lane sizes

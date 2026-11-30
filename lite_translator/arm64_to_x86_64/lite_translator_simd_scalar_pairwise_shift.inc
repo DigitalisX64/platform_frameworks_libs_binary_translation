@@ -60,7 +60,7 @@
   // FMAX-family (gives +0 if either is +0) or OR(a,b) for FMIN-family
   // (gives -0 if either is -0).  In the (-0,-0) case AND/OR both produce
   // -0, which matches ARM's "sign of -0 is preserved" for both families.
-  void AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseArgs& args) {
+  void AdvSimdScalarPairwiseLowering(const Decoder::AdvSimdScalarPairwiseArgs& args) {
     using Op = Decoder::AdvSimdScalarPairwiseOpcode;
     if (args.is_fp16 && !host_platform::kHasF16C) { success_ = false; return; }
     const auto opc = args.opcode;

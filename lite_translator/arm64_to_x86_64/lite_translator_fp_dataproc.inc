@@ -23,7 +23,7 @@
 //   FpDataProc1, EmitArmFpMinMax, FpDataProc2, FpCompare, FpConditionalCompare,
 //   BuildUnsignedEstimateTable, UnsignedEstimateTable
 
-  void FpDataProc1(const Decoder::FpDataProc1Args& args) {
+  void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
     // JIT path for FP one-source ops across FP16/FP32/FP64.
     //
     //   FMOV          : direct copy (no F16C).
@@ -570,7 +570,7 @@
   // mantissa fully covers a single-rounding narrowing from any FP16 op result.
   // RNE matches the ARM default rounding mode (FPCR.RMode=0, ties-to-even).
   // F16C is part of the IvyBridge+ baseline; bail to interpreter if absent.
-  void FpDataProc2(const Decoder::FpDataProc2Args& args) {
+  void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args) {
     // Only handle single (ftype=00), double (ftype=01), and half (ftype=11).
     if (args.ftype == 0b10) { Undefined(); return; }
     if (args.ftype == 0b11 && !host_platform::kHasF16C) { success_ = false; return; }
