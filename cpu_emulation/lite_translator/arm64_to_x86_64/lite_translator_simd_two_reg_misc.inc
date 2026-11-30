@@ -1530,8 +1530,8 @@
           // Build FP32 sign-bit broadcast mask.
           as_.Pcmpeqd(smask, smask);
           as_.Pslld(smask, int8_t{31});
-          // Build 0.5 (FP32) broadcast across all 4 dwords.
-          as_.Movl(gp_half, int32_t{0x3F000000});
+          // Build pred(0.5) (FP32) broadcast across all 4 dwords (0.5 would round 0.4999.. up).
+          as_.Movl(gp_half, int32_t{0x3EFFFFFF});
           as_.Movd(half, gp_half);
           as_.Pshufd(half, half, static_cast<int8_t>(0x00));
           if (!args.q) {
@@ -1614,20 +1614,20 @@
           as_.Pslld(copysign, int8_t{31});
         }
         as_.Pand(copysign, xn);
-        // Build per-lane 0.5 broadcast in half (FP32: 0x3F000000, FP64:
-        // 0x3FE0000000000000).  Move via a GP scratch -> Movd/Movq -> Pshufd.
+        // Build per-lane pred(0.5) broadcast in half (FP32: 0x3EFFFFFF, FP64:
+        // 0x3FDFFFFFFFFFFFFF).  Move via a GP scratch -> Movd/Movq -> Pshufd.
         Register gp_half = AllocTempReg();
         if (gp_half == no_register) { Undefined(); return; }
         if (is_double) {
-          as_.Movq(gp_half, int64_t{0x3FE0000000000000LL});
+          as_.Movq(gp_half, int64_t{0x3FDFFFFFFFFFFFFFLL});  // pred(0.5): 0.5 rounds 0.4999.. up
           as_.Movq(half, gp_half);
           // imm=0x44 = 01_00_01_00 -> broadcast low 64 bits across both
           // 64-bit lanes of the XMM.
           as_.Pshufd(half, half, static_cast<int8_t>(0x44));
         } else {
-          as_.Movl(gp_half, int32_t{0x3F000000});
+          as_.Movl(gp_half, int32_t{0x3EFFFFFF});  // pred(0.5)
           as_.Movd(half, gp_half);
-          // imm=0x00 broadcasts the low dword across all 4 dwords.
+          // imm=0x00 broadcast the low dword across all 4 dwords.
           as_.Pshufd(half, half, static_cast<int8_t>(0x00));
         }
         // copysign |= half  -> per-lane sign(xn) * 0.5.
@@ -2211,7 +2211,7 @@
           as_.Pcmpeqd(copysign, copysign);
           as_.Psllq(copysign, int8_t{63});                 // 0x8000.. per lane
           as_.Pand(copysign, xn);                          // sign bit of xn
-          as_.Movq(gp_half, int64_t{0x3FE0000000000000LL});  // 0.5 (FP64)
+          as_.Movq(gp_half, int64_t{0x3FDFFFFFFFFFFFFFLL});  // pred(0.5): 0.5 rounds 0.4999.. up
           as_.Movq(half, gp_half);
           as_.Pshufd(half, half, static_cast<int8_t>(0x44));
           as_.Por(copysign, half);                          // sign(xn) | 0.5
@@ -2322,7 +2322,7 @@
         as_.Pcmpeqd(copysign, copysign);
         as_.Pslld(copysign, int8_t{31});                  // 0x80000000 per lane
         as_.Pand(copysign, xn);                            // sign bit of xn
-        as_.Movl(gp_half, int32_t{0x3F000000});            // 0.5 (FP32)
+        as_.Movl(gp_half, int32_t{0x3EFFFFFF});            // pred(0.5): 0.5 rounds 0.4999.. up
         as_.Movd(half, gp_half);
         as_.Pshufd(half, half, static_cast<int8_t>(0x00));
         as_.Por(copysign, half);                           // sign(xn) | 0.5

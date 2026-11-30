@@ -1241,20 +1241,21 @@
       }
 
       // |x| < threshold: build copysign(0.5, x) in half_xmm, add to xmm.
-      // FP32 bits of copysign(0.5, x) = (bits(x) & 0x80000000) | 0x3F000000.
-      // FP64 high 32 bits = (high32(bits(x)) & 0x80000000) | 0x3FE00000;
-      // low 32 bits are 0.  Mirrors the FRINTA pattern at line ~5400.
+      // Adds copysign(pred(0.5), x): adding 0.5 itself would round 0.4999... up to 1.
+      // FP32 bits = (bits(x) & 0x80000000) | 0x3EFFFFFF.
+      // FP64 high 32 bits = (high32(bits(x)) & 0x80000000) | 0x3FDFFFFF;
+      // low 32 bits are all ones.  Mirrors the FRINTA pattern at line ~5400.
       if (args.ftype == 0b00) {
         as_.Movd(tmp, xmm);
         as_.Andl(tmp, static_cast<int32_t>(0x80000000));
-        as_.Orl(tmp, int32_t{0x3F000000});
+        as_.Orl(tmp, int32_t{0x3EFFFFFF});  // pred(0.5): 0.5 would round 0.49999997 up
         as_.Movd(half_xmm, tmp);
         as_.Addss(xmm, half_xmm);
       } else {
         as_.Movl(tmp, {.base = Assembler::rbp, .disp = src_off + 4});
         as_.Andl(tmp, static_cast<int32_t>(0x80000000));
-        as_.Orl(tmp, int32_t{0x3FE00000});
-        as_.Pxor(half_xmm, half_xmm);
+        as_.Orl(tmp, int32_t{0x3FDFFFFF});  // high32(pred(0.5d))
+        as_.Pcmpeqd(half_xmm, half_xmm);    // low32(pred(0.5d)) = ~0
         as_.Pinsrd(half_xmm, tmp, int8_t{1});
         as_.Addsd(xmm, half_xmm);
       }
