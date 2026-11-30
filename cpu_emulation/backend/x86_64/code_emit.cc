@@ -284,6 +284,11 @@ void Jump::Emit(CodeEmitter* as) const {
       as->Movq(as->rax, target_);
       EmitExitGeneratedCode(as, as->rax);
       break;
+    // region digitalis
+    case Kind::kInterpret:
+      EmitInterpretInsn(as, target_);
+      break;
+    // endregion
   }
 }
 

@@ -20,6 +20,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <tuple>
 #include <utility>
@@ -414,8 +415,10 @@ class HeavyOptimizerFrontend {
   void FpIntConversion(const Decoder::FpIntConvArgs& args);
 
   void FpDataProc1(const Decoder::FpDataProc1Args& args);
+  void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args);
 
   void FpDataProc2(const Decoder::FpDataProc2Args& args);
+  void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args);
 
   // FCMP/FCMPE Sn/Dn, Sm/Dm (or #0.0): compare and set NZCV. Lowers to x86
   // UCOMIS{S,D} (now allowlisted as UcomiseXRegXReg) followed by the FP-specific
@@ -509,18 +512,21 @@ class HeavyOptimizerFrontend {
   void AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args);
 
   void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args);
+  void AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args);
 
   void AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArgs& args);
 
   void AdvSimdSingleStruct(const Decoder::AdvSimdSingleStructArgs& args);
 
   void AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& args);
+  void AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwoRegMiscArgs& args);
 
   void AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScalarTwoRegMiscArgs& args);
 
   void AdvSimdScalarThreeSame(const Decoder::AdvSimdScalarThreeSameArgs& args);
 
   void AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseArgs& args);
+  void AdvSimdScalarPairwiseLowering(const Decoder::AdvSimdScalarPairwiseArgs& args);
 
   void AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArgs& args);
 
@@ -1051,6 +1057,14 @@ class HeavyOptimizerFrontend {
 
   void GenJump(GuestAddr target);
   void ExitGeneratedCode(GuestAddr target);
+
+  // NaN guards: FMAX/FMIN-family instructions with a NaN source leave the region for the
+  // interpreter (Jump kind kInterpret); arithmetic results holding x86's negative default NaN get
+  // Arm's positive one. Mirrors lite's FpNaNGuardSources/FpNaNGuardResult, which say more.
+  void FpNaNGuardSources(std::initializer_list<uint8_t> srcs, bool is_double, int lanes);
+  void FpNaNGuardResult(uint8_t rd, bool is_double);
+  // Flags of a test that is non-zero when one of the low `bytes` bytes of nan_mask is set.
+  Register TestNaNMask(SimdReg nan_mask, int bytes);
   void ExitRegionIndirect(Register target);
 
   // After a faulting host memory access, split off a recovery basic block that

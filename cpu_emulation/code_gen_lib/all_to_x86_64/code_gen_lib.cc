@@ -130,6 +130,15 @@ void EmitSyscall(x86_64::Assembler* as, GuestAddr pc) {
   EmitDirectDispatch(as, pc + 4, /*check_pending_signals=*/true);
 }
 
+// region digitalis
+// Leaves generated code to run the instruction at pc (and on, until translated code) in the
+// interpreter: the guest state must be in ThreadState, as at any region exit.
+void EmitInterpretInsn(x86_64::Assembler* as, GuestAddr pc) {
+  as->Movq(as->rax, pc);
+  as->Jmp32(kEntryInterpret);
+}
+// endregion
+
 void EmitDirectDispatch(x86_64::Assembler* as, GuestAddr pc, bool check_pending_signals) {
   // insn_addr is passed between regions in rax.
   as->Movq(as->rax, pc);

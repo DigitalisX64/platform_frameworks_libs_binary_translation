@@ -555,6 +555,9 @@ class Jump final : public MachineInsn {
     kJumpWithoutPendingSignalsCheck,
     kExitGeneratedCode,
     kSyscall,
+    // region digitalis
+    kInterpret,  // run the instruction at target in the interpreter (EmitInterpretInsn)
+    // endregion
   };
 
   struct WithOptimizedABI {};
