@@ -2220,6 +2220,7 @@ class Interpreter {
           int64_t doubled;
           if (sn == int_min_in && sm == int_min_in) {
             doubled = int_max_out;
+            SetFpsrQc();
           } else {
             doubled = 2 * sn * sm;
           }
@@ -2262,6 +2263,7 @@ class Interpreter {
           int64_t addend;
           if (sn == int_min_in && sm == int_min_in) {
             addend = int_max_out;
+            SetFpsrQc();
           } else {
             addend = 2 * sn * sm;
           }
@@ -2286,14 +2288,10 @@ class Interpreter {
             bool s_neg = sum < 0;
             if (a_neg == b_neg && a_neg != s_neg) {
               sum = a_neg ? int_min_out : int_max_out;
+              SetFpsrQc();
             }
           } else {
-            sum = acc + addend;
-            if (sum > int_max_out) {
-              sum = int_max_out;
-            } else if (sum < int_min_out) {
-              sum = int_min_out;
-            }
+            sum = SatClampSigned(acc + addend, int_min_out, int_max_out);
           }
           set_result(i, static_cast<uint64_t>(sum));
         }
@@ -4750,22 +4748,23 @@ class Interpreter {
         int64_t smin = (bits_local == 64) ? INT64_MIN
                                           : -(1LL << (bits_local - 1));
         AdvSimdThreeSameElementWiseSigned(src_n, src_m, esize, num_elements, &result,
-            [smax, smin](int64_t a, int64_t b) -> int64_t {
-              int64_t sum = a + b;
-              if (b > 0 && sum < a) return smax;
-              if (b < 0 && sum > a) return smin;
-              if (sum > smax) return smax;
-              if (sum < smin) return smin;
-              return sum;
+            [this, smax, smin](int64_t a, int64_t b) -> int64_t {
+              __int128 sum = __int128{a} + b;
+              if (sum > smax || sum < smin) {
+                SetFpsrQc();
+                return sum > smax ? smax : smin;
+              }
+              return static_cast<int64_t>(sum);
             });
         break;
       }
       case Decoder::AdvSimdThreeSameOpcode::kUqadd:
         AdvSimdThreeSameElementWise(src_n, src_m, esize, num_elements, &result,
-            [](uint64_t a, uint64_t b, uint8_t es) -> uint64_t {
-              uint64_t sum = a + b;
+            [this](uint64_t a, uint64_t b, uint8_t es) -> uint64_t {
+              __uint128_t sum = __uint128_t{a} + b;
               uint64_t mask = (es >= 8) ? ~0ULL : ((1ULL << (es * 8)) - 1);
-              return (sum > mask) ? mask : sum;
+              if (sum > mask) SetFpsrQc();
+              return (sum > mask) ? mask : static_cast<uint64_t>(sum);
             });
         break;
       case Decoder::AdvSimdThreeSameOpcode::kSqsub: {
@@ -4775,19 +4774,20 @@ class Interpreter {
         int64_t smin = (bits_local == 64) ? INT64_MIN
                                           : -(1LL << (bits_local - 1));
         AdvSimdThreeSameElementWiseSigned(src_n, src_m, esize, num_elements, &result,
-            [smax, smin](int64_t a, int64_t b) -> int64_t {
-              int64_t diff = a - b;
-              if (b > 0 && diff > a) return smin;
-              if (b < 0 && diff < a) return smax;
-              if (diff > smax) return smax;
-              if (diff < smin) return smin;
-              return diff;
+            [this, smax, smin](int64_t a, int64_t b) -> int64_t {
+              __int128 diff = __int128{a} - b;
+              if (diff > smax || diff < smin) {
+                SetFpsrQc();
+                return diff > smax ? smax : smin;
+              }
+              return static_cast<int64_t>(diff);
             });
         break;
       }
       case Decoder::AdvSimdThreeSameOpcode::kUqsub:
         AdvSimdThreeSameElementWise(src_n, src_m, esize, num_elements, &result,
-            [](uint64_t a, uint64_t b, uint8_t /*esize*/) -> uint64_t {
+            [this](uint64_t a, uint64_t b, uint8_t /*esize*/) -> uint64_t {
+              if (a < b) SetFpsrQc();
               return (a > b) ? (a - b) : 0;
             });
         break;
@@ -4849,7 +4849,7 @@ class Interpreter {
                                  args.opcode == Decoder::AdvSimdThreeSameOpcode::kUqrshl);
         AdvSimdThreeSameElementWise(
             src_n, src_m, esize, num_elements, &result,
-            [is_signed, rounding, saturating](uint64_t a, uint64_t b, uint8_t es) -> uint64_t {
+            [this, is_signed, rounding, saturating](uint64_t a, uint64_t b, uint8_t es) -> uint64_t {
               const uint32_t bits = es * 8;
               const int32_t shift = static_cast<int8_t>(b & 0xFF);
               // Sign- or zero-extend the element into a wide signed accumulator.
@@ -4897,15 +4897,12 @@ class Interpreter {
                           : (v >> rshift);  // arithmetic for signed v
               }
               if (saturating) {
-                if (is_signed) {
-                  const __int128 maxv = (__int128{1} << (bits - 1)) - 1;
-                  const __int128 minv = -(__int128{1} << (bits - 1));
-                  res = res > maxv ? maxv : (res < minv ? minv : res);
-                } else {
-                  const __int128 maxv =
-                      (bits >= 64) ? static_cast<__int128>(~0ULL) : ((__int128{1} << bits) - 1);
-                  res = res < 0 ? __int128{0} : (res > maxv ? maxv : res);
-                }
+                const __int128 maxv = is_signed  ? (__int128{1} << (bits - 1)) - 1
+                                      : bits >= 64 ? static_cast<__int128>(~0ULL)
+                                                   : (__int128{1} << bits) - 1;
+                const __int128 minv = is_signed ? -(__int128{1} << (bits - 1)) : __int128{0};
+                if (res > maxv || res < minv) SetFpsrQc();
+                res = res > maxv ? maxv : (res < minv ? minv : res);
               }
               const uint64_t mask = (bits >= 64) ? ~0ULL : ((1ULL << bits) - 1);
               return static_cast<uint64_t>(res) & mask;
@@ -5032,12 +5029,9 @@ class Interpreter {
                           ? (static_cast<__int128>(1) << (bits_local - 1))
                           : __int128{0};
         AdvSimdThreeSameElementWiseSigned(src_n, src_m, esize, num_elements, &result,
-            [smax, smin, round, bits_local](int64_t a, int64_t b) -> int64_t {
+            [this, smax, smin, round, bits_local](int64_t a, int64_t b) -> int64_t {
               __int128 product = (static_cast<__int128>(2) * a * b) + round;
-              int64_t high = static_cast<int64_t>(product >> bits_local);
-              if (high > smax) return smax;
-              if (high < smin) return smin;
-              return high;
+              return SatClampSigned(static_cast<int64_t>(product >> bits_local), smin, smax);
             });
         break;
       }
@@ -5072,9 +5066,7 @@ class Interpreter {
 
           // Stage 1: SQRDMULH(a, b).  2*a*b fits int64_t for esize<=4.
           __int128 product = (static_cast<__int128>(2) * a * b) + round;
-          int64_t addend = static_cast<int64_t>(product >> bits_local);
-          if (addend > smax) addend = smax;
-          if (addend < smin) addend = smin;
+          int64_t addend = SatClampSigned(static_cast<int64_t>(product >> bits_local), smin, smax);
 
           // Stage 2: signed-saturating add/sub into Vd[i].
           uint64_t acc_u = 0;
@@ -5082,9 +5074,7 @@ class Interpreter {
                  reinterpret_cast<const uint8_t*>(&dst) + i * esize,
                  esize);
           int64_t acc = static_cast<int64_t>(acc_u << shift) >> shift;
-          int64_t out = is_sub ? acc - addend : acc + addend;
-          if (out > smax) out = smax;
-          if (out < smin) out = smin;
+          int64_t out = SatClampSigned(is_sub ? acc - addend : acc + addend, smin, smax);
           uint64_t out_u = static_cast<uint64_t>(out);
           memcpy(reinterpret_cast<uint8_t*>(&result) + i * esize, &out_u, esize);
         }
@@ -6104,6 +6094,7 @@ class Interpreter {
         int64_t out;
         if (signed_val == int_min) {
           out = int_max;  // saturate (single saturating input per ARM ARM)
+          SetFpsrQc();
         } else if (is_neg) {
           out = -signed_val;
         } else {
@@ -6125,14 +6116,7 @@ class Interpreter {
         uint64_t dst_umax = (dst_esize == 8)
                                 ? ~uint64_t{0}
                                 : ((uint64_t{1} << (dst_esize * 8)) - 1);
-        uint64_t out;
-        if (s < 0) {
-          out = 0;
-        } else if (static_cast<uint64_t>(s) > dst_umax) {
-          out = dst_umax;
-        } else {
-          out = static_cast<uint64_t>(s);
-        }
+        uint64_t out = SatClampUnsigned(s, dst_umax);
         memcpy(&result, &out, dst_esize);
         break;
       }
@@ -6156,11 +6140,10 @@ class Interpreter {
           int64_t s = static_cast<int64_t>(raw << (64 - src_esize * 8)) >>
                       (64 - src_esize * 8);
           int64_t smax = static_cast<int64_t>(dst_emask >> 1);
-          int64_t smin = -smax - 1;
-          if (s > smax) s = smax;
-          if (s < smin) s = smin;
+          s = SatClampSigned(s, -smax - 1, smax);
           out = static_cast<uint64_t>(s) & dst_emask;
         } else {
+          if (raw > dst_emask) SetFpsrQc();
           out = (raw > dst_emask) ? dst_emask : raw;
         }
         memcpy(&result, &out, dst_esize);
@@ -6416,38 +6399,19 @@ class Interpreter {
           const int64_t smin = (bits_local == 64)
                                    ? INT64_MIN
                                    : -(int64_t{1} << (bits_local - 1));
-          int64_t res;
-          if (!is_sub) {
-            // SQADD.  Mirrors the vector path's lambda (lines 4330-4345)
-            // — the int64 overflow checks at bits_local=64 still hold
-            // because two signed adds can only overflow toward INT64_MIN
-            // or INT64_MAX, both of which the smax/smin clamps catch.
-            int64_t sum = static_cast<int64_t>(
-                static_cast<uint64_t>(sa) + static_cast<uint64_t>(sb));
-            if (sb > 0 && sum < sa) res = smax;
-            else if (sb < 0 && sum > sa) res = smin;
-            else if (sum > smax) res = smax;
-            else if (sum < smin) res = smin;
-            else res = sum;
-          } else {
-            // SQSUB.  Same logic as the vector path's lambda (lines
-            // 4355-4370): sa - sb saturates to the per-width signed range.
-            int64_t diff = static_cast<int64_t>(
-                static_cast<uint64_t>(sa) - static_cast<uint64_t>(sb));
-            if (sb > 0 && diff > sa) res = smin;
-            else if (sb < 0 && diff < sa) res = smax;
-            else if (diff > smax) res = smax;
-            else if (diff < smin) res = smin;
-            else res = diff;
-          }
+          const __int128 exact = is_sub ? __int128{sa} - sb : __int128{sa} + sb;
+          int64_t res = exact > smax ? smax : exact < smin ? smin : static_cast<int64_t>(exact);
+          if (exact > smax || exact < smin) SetFpsrQc();
           r = static_cast<uint64_t>(res) & mask;
         } else {
           // Unsigned: UQADD (sum > mask -> mask) / UQSUB (a < b -> 0).
           if (!is_sub) {
             uint64_t sum = a + b;
             r = (sum > mask || sum < a) ? mask : sum;
+            if (sum > mask || sum < a) SetFpsrQc();
           } else {
             r = (a > b) ? (a - b) : 0;
+            if (a < b) SetFpsrQc();
           }
         }
         // Write low `bits_local` bits, zero the upper 128 - bits_local bits.
@@ -6500,8 +6464,10 @@ class Interpreter {
             // Left shift, saturate if any bit beyond the sign bit gets set.
             if (sh >= bits_local) {
               res = (sa > 0) ? smax : ((sa < 0) ? smin : int64_t{0});
+              if (sa != 0) SetFpsrQc();
             } else {
               __int128 shifted = static_cast<__int128>(sa) << sh;
+              if (shifted > smax || shifted < smin) SetFpsrQc();
               if (shifted > smax) res = smax;
               else if (shifted < smin) res = smin;
               else res = static_cast<int64_t>(shifted);
@@ -6530,8 +6496,7 @@ class Interpreter {
           // Right shifts can't grow beyond [smin, smax], but rounding can
           // bump a positive value across smax (e.g. esize=1, sa=127, rshift=
           // very-large rounding edge cases); clamp defensively.
-          if (res > smax) res = smax;
-          if (res < smin) res = smin;
+          res = SatClampSigned(res, smin, smax);
           r = static_cast<uint64_t>(res) & mask;
         } else {
           const uint64_t ua = a;
@@ -6539,8 +6504,10 @@ class Interpreter {
           if (sh > 0) {
             if (sh >= bits_local) {
               res = (ua != 0) ? mask : 0;
+              if (ua != 0) SetFpsrQc();
             } else {
               __uint128_t shifted = static_cast<__uint128_t>(ua) << sh;
+              if (shifted > static_cast<__uint128_t>(mask)) SetFpsrQc();
               if (shifted > static_cast<__uint128_t>(mask)) res = mask;
               else res = static_cast<uint64_t>(shifted);
             }
@@ -6555,6 +6522,7 @@ class Interpreter {
                 __uint128_t sum = static_cast<__uint128_t>(ua) +
                                   (static_cast<__uint128_t>(1) << (rshift - 1));
                 res = static_cast<uint64_t>(sum >> rshift);
+                if (res > mask) SetFpsrQc();
                 if (res > mask) res = mask;
               }
             } else {
@@ -7051,6 +7019,7 @@ class Interpreter {
           int64_t out;
           if (signed_val == int_min) {
             out = int_max;  // saturate (single saturating input per ARM ARM)
+            SetFpsrQc();
           } else if (is_neg) {
             out = -signed_val;
           } else {
@@ -7956,6 +7925,7 @@ class Interpreter {
             sum = static_cast<__int128_t>(dst_elem) + s_src;
             __int128_t max_u = (bits >= 64) ? ((static_cast<__int128_t>(1) << 64) - 1)
                                             : ((static_cast<__int128_t>(1) << bits) - 1);
+            if (sum < 0 || sum > max_u) SetFpsrQc();
             if (sum < 0) sum = 0;
             else if (sum > max_u) sum = max_u;
           } else {
@@ -7965,6 +7935,7 @@ class Interpreter {
             sum = s_dst + static_cast<__int128_t>(src_elem);
             __int128_t max_s = (static_cast<__int128_t>(1) << (bits - 1)) - 1;
             __int128_t min_s = -(static_cast<__int128_t>(1) << (bits - 1));
+            if (sum > max_s || sum < min_s) SetFpsrQc();
             if (sum > max_s) sum = max_s;
             else if (sum < min_s) sum = min_s;
           }
@@ -8048,12 +8019,11 @@ class Interpreter {
             // Sign-extend src to int64
             int64_t s = SignExtendElem(raw, src_esize * 8);
             int64_t smax = static_cast<int64_t>(dst_smax);
-            int64_t smin = -smax - 1;
-            if (s > smax) s = smax;
-            if (s < smin) s = smin;
+            s = SatClampSigned(s, -smax - 1, smax);
             out = static_cast<uint64_t>(s) & dst_emask;
           } else {
             // Unsigned saturate to dst_emask.
+            if (raw > dst_emask) SetFpsrQc();
             out = (raw > dst_emask) ? dst_emask : raw;
           }
           (void)dst_smin_bits;  // silence unused warning when only used in is_signed branch above
@@ -8080,14 +8050,7 @@ class Interpreter {
           memcpy(&raw, reinterpret_cast<const uint8_t*>(&src) + i * src_esize, src_esize);
           // Sign-extend the source to int64_t.
           int64_t s = SignExtendElem(raw, src_esize * 8);
-          uint64_t out;
-          if (s < 0) {
-            out = 0;
-          } else if (static_cast<uint64_t>(s) > dst_umax) {
-            out = dst_umax;
-          } else {
-            out = static_cast<uint64_t>(s);
-          }
+          uint64_t out = SatClampUnsigned(s, dst_umax);
           memcpy(reinterpret_cast<uint8_t*>(&result) + dst_offset + i * esize, &out, esize);
         }
         break;
@@ -8314,12 +8277,9 @@ class Interpreter {
 
       AdvSimdThreeSameElementWiseSigned(
           src_n, bcast, esize, num_elements, &result,
-          [smax, smin, round, bits_local](int64_t a, int64_t b) -> int64_t {
+          [this, smax, smin, round, bits_local](int64_t a, int64_t b) -> int64_t {
             __int128 product = (static_cast<__int128>(2) * a * b) + round;
-            int64_t high = static_cast<int64_t>(product >> bits_local);
-            if (high > smax) return smax;
-            if (high < smin) return smin;
-            return high;
+            return SatClampSigned(static_cast<int64_t>(product >> bits_local), smin, smax);
           });
 
       ClearUpperIfNotQ(&result, args.q);
@@ -8375,9 +8335,7 @@ class Interpreter {
         // 2*lane_s*indexed_s fits int64_t for esize <= 4 (|product| <= 2^62).
         __int128 product =
             (static_cast<__int128>(2) * lane_s * indexed_s) + round;
-        int64_t addend = static_cast<int64_t>(product >> bits_local);
-        if (addend > smax) addend = smax;
-        if (addend < smin) addend = smin;
+        int64_t addend = SatClampSigned(static_cast<int64_t>(product >> bits_local), smin, smax);
 
         // Stage 2: signed-saturating add/sub of addend into Vd[i].
         uint64_t acc_u = 0;
@@ -8385,9 +8343,7 @@ class Interpreter {
                reinterpret_cast<const uint8_t*>(&result) + i * esize,
                esize);
         int64_t acc = static_cast<int64_t>(acc_u << shift) >> shift;
-        int64_t out = is_sub ? acc - addend : acc + addend;
-        if (out > smax) out = smax;
-        if (out < smin) out = smin;
+        int64_t out = SatClampSigned(is_sub ? acc - addend : acc + addend, smin, smax);
         uint64_t out_u = static_cast<uint64_t>(out);
         memcpy(reinterpret_cast<uint8_t*>(&result) + i * esize, &out_u, esize);
       }
@@ -8519,6 +8475,7 @@ class Interpreter {
         int64_t doubled;
         if (sn == int_min_in && indexed_s == int_min_in) {
           doubled = int_max_out;
+          SetFpsrQc();
         } else {
           doubled = 2 * sn * indexed_s;
         }
@@ -8546,14 +8503,10 @@ class Interpreter {
             bool s_neg = sum < 0;
             if (a_neg == b_neg && a_neg != s_neg) {
               sum = a_neg ? int_min_out : int_max_out;
+              SetFpsrQc();
             }
           } else {
-            sum = acc + addend;
-            if (sum > int_max_out) {
-              sum = int_max_out;
-            } else if (sum < int_min_out) {
-              sum = int_min_out;
-            }
+            sum = SatClampSigned(acc + addend, int_min_out, int_max_out);
           }
           memcpy(reinterpret_cast<uint8_t*>(&new_result) + i * out_esize,
                  &sum, out_esize);
@@ -9260,6 +9213,7 @@ class Interpreter {
           int64_t signed_val = SignExtendElem(elem, bits);
           __int128_t wide = static_cast<__int128_t>(signed_val) << shift;
           int64_t clamped;
+          if (wide > signed_max || wide < signed_min) SetFpsrQc();
           if (wide > signed_max) clamped = signed_max;
           else if (wide < signed_min) clamped = signed_min;
           else clamped = static_cast<int64_t>(wide);
@@ -9276,6 +9230,7 @@ class Interpreter {
           uint64_t elem = 0;
           memcpy(&elem, reinterpret_cast<const uint8_t*>(&src) + i * esize, esize);
           __uint128_t wide = static_cast<__uint128_t>(elem) << shift;
+          if (wide > umax) SetFpsrQc();
           uint64_t r = (wide > umax) ? umax : static_cast<uint64_t>(wide);
           r &= emask;
           memcpy(reinterpret_cast<uint8_t*>(&result) + i * esize, &r, esize);
@@ -9293,8 +9248,10 @@ class Interpreter {
           uint64_t r;
           if (signed_val < 0) {
             r = 0;
+            SetFpsrQc();
           } else {
             __uint128_t wide = static_cast<__uint128_t>(signed_val) << shift;
+            if (wide > umax) SetFpsrQc();
             r = (wide > umax) ? umax : static_cast<uint64_t>(wide);
           }
           r &= emask;
@@ -9375,6 +9332,7 @@ class Interpreter {
           uint64_t elem = 0;
           memcpy(&elem, reinterpret_cast<const uint8_t*>(&src) + i * src_esize, src_esize);
           uint64_t shifted = (narrow_rshift >= src_bits) ? 0 : (elem >> narrow_rshift);
+          if (shifted > sat_max) SetFpsrQc();
           if (shifted > sat_max) shifted = sat_max;
           uint64_t r = shifted & sat_max;
           memcpy(reinterpret_cast<uint8_t*>(&result) + dst_offset + i * esize, &r, esize);
@@ -9488,6 +9446,7 @@ class Interpreter {
           memcpy(&elem, reinterpret_cast<const uint8_t*>(&src) + i * src_esize, src_esize);
           __uint128_t wide = static_cast<__uint128_t>(elem) + (__uint128_t{1} << (narrow_rshift - 1));
           uint64_t shifted = static_cast<uint64_t>(wide >> narrow_rshift);
+          if (shifted > sat_max) SetFpsrQc();
           if (shifted > sat_max) shifted = sat_max;
           uint64_t r = shifted & sat_max;
           memcpy(reinterpret_cast<uint8_t*>(&result) + dst_offset + i * esize, &r, esize);
@@ -9830,14 +9789,16 @@ class Interpreter {
   }
 
   // Clamp a signed value to the inclusive [min, max] range.
-  static int64_t SatClampSigned(int64_t value, int64_t min, int64_t max) {
+  int64_t SatClampSigned(int64_t value, int64_t min, int64_t max) {
+    if (value > max || value < min) SetFpsrQc();
     if (value > max) return max;
     if (value < min) return min;
     return value;
   }
 
   // Clamp a signed value to the unsigned [0, max] range (negatives saturate to 0).
-  static uint64_t SatClampUnsigned(int64_t value, uint64_t max) {
+  uint64_t SatClampUnsigned(int64_t value, uint64_t max) {
+    if (value < 0 || static_cast<uint64_t>(value) > max) SetFpsrQc();
     if (value < 0) return 0;
     if (static_cast<uint64_t>(value) > max) return max;
     return static_cast<uint64_t>(value);
