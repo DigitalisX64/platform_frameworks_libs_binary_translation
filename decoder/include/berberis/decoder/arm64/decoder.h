@@ -1534,6 +1534,14 @@ class Decoder {
     kSqxtn,   // SQXTN  (scalar): signed saturating extract narrow         (opcode=10100, U=0; size ∈ {B,H,S})
     kUqxtn,   // UQXTN  (scalar): unsigned saturating extract narrow       (opcode=10100, U=1; size ∈ {B,H,S})
     kFcvtxn,  // FCVTXN (scalar): FP64→FP32 round-to-odd narrow             (opcode=10110, U=1; size=01)
+    // FP → int with an explicit rounding: N(earest even), P(lus inf), M(inus inf). sz=size&1.
+    kFcvtns, kFcvtnu, kFcvtps, kFcvtpu, kFcvtms, kFcvtmu,
+    kFrecpx,  // FRECPX (opcode=11111, U=0, size=1x)
+    // Integer compares against zero, ABS, NEG: size=11 (D) only.
+    kCmgtZero, kCmgeZero, kCmeqZero, kCmleZero, kCmltZero, kAbs, kNeg,
+    // FP compares against zero: size=1x, sz=size&1.
+    kFcmgtZero, kFcmgeZero, kFcmeqZero, kFcmleZero, kFcmltZero,
+    kSuqadd, kUsqadd,  // opcode=00011: saturating accumulate, all sizes
   };
 
   struct AdvSimdScalarTwoRegMiscArgs {
@@ -1864,6 +1872,8 @@ class Decoder {
     kSqdmulhScalarIdx,
     kSqrdmulhScalarIdx,
     kSqdmullScalarIdx,
+    kSqdmlalScalarIdx,  // opcode=0011: Vd = SignedSat(Vd + SignedSat(2*Vn*Vm[i]))
+    kSqdmlslScalarIdx,  // opcode=0111: Vd = SignedSat(Vd - SignedSat(2*Vn*Vm[i]))
   };
 
   struct AdvSimdScalarXIdxArgs {
@@ -3093,6 +3103,36 @@ class Decoder {
     if (!bit31 && GetBits<30, 1>() && GetBits<24, 5>() == 0b11110 &&
         GetBits<17, 5>() == 0b10000 && GetBits<10, 2>() == 0b10) {
       DecodeAdvSimdScalarTwoRegMisc();
+      return;
+    }
+
+    // AdvSIMD scalar three different: 01 U 11110 size 1 Rm opcode 00 Rn Rd. Only SQDMLAL (1001),
+    // SQDMLSL (1011), SQDMULL (1101) with U=0, size H or S exist; each is its by-element twin
+    // reading lane 0 of Vm, so it goes to the same consumer with index 0.
+    if (!bit31 && GetBits<30, 1>() && GetBits<24, 5>() == 0b11110 && GetBits<21, 1>() &&
+        GetBits<10, 2>() == 0b00) {
+      uint8_t size = GetBits<22, 2>();
+      uint8_t opcode = GetBits<12, 4>();
+      AdvSimdScalarXIdxOpcode op;
+      if (GetBits<29, 1>() || (size != 0b01 && size != 0b10)) {
+        Undefined();
+        return;
+      } else if (opcode == 0b1001) {
+        op = AdvSimdScalarXIdxOpcode::kSqdmlalScalarIdx;
+      } else if (opcode == 0b1011) {
+        op = AdvSimdScalarXIdxOpcode::kSqdmlslScalarIdx;
+      } else if (opcode == 0b1101) {
+        op = AdvSimdScalarXIdxOpcode::kSqdmullScalarIdx;
+      } else {
+        Undefined();
+        return;
+      }
+      insn_consumer_->AdvSimdScalarXIndexedElement({.opcode = op,
+                                                    .rd = static_cast<uint8_t>(GetBits<0, 5>()),
+                                                    .rn = static_cast<uint8_t>(GetBits<5, 5>()),
+                                                    .rm = static_cast<uint8_t>(GetBits<16, 5>()),
+                                                    .index = 0,
+                                                    .size = size});
       return;
     }
 
@@ -5660,19 +5700,59 @@ class Decoder {
                : AdvSimdScalarTwoRegMiscOpcode::kFcvtas;
         break;
       case 0b11011:
-        // FCVTZS (U=0) / FCVTZU (U=1): float → integer, round toward zero.
-        // Per ARM ARM "AdvSIMD scalar two-register miscellaneous (FP)" table,
-        // the real FCVTZS/FCVTZU encoding uses a=bit23=1 (size ∈ {10, 11}
-        // where sz=bit22 selects single vs double).  bit23=0 is the
-        // unimplemented FCVTMS/FCVTMU (round toward -inf) — accept both
-        // bit23 values to preserve pre-existing dispatch surface (the legacy
-        // bit23=0 path silently produced truncate-toward-zero semantics; we
-        // keep that to avoid disturbing any test that hit it), and route
-        // both to kFcvtzs/kFcvtzu.  The interpreter handler reads only the
-        // sz bit (size & 1) to choose single (0) vs double (1).
-        // llvm-mc-21 check: fcvtzs s1, s0 → 0x5ea1b801 (bit23=1, sz=0).
-        op = u ? AdvSimdScalarTwoRegMiscOpcode::kFcvtzu
-               : AdvSimdScalarTwoRegMiscOpcode::kFcvtzs;
+        // bit23=1: FCVTZS/FCVTZU (toward zero); bit23=0: FCVTMS/FCVTMU (toward -inf).
+        // sz=bit22 selects single vs double. fcvtzs s1, s0 → 0x5ea1b801.
+        if (size & 0b10) {
+          op = u ? AdvSimdScalarTwoRegMiscOpcode::kFcvtzu
+                 : AdvSimdScalarTwoRegMiscOpcode::kFcvtzs;
+        } else {
+          op = u ? AdvSimdScalarTwoRegMiscOpcode::kFcvtmu
+                 : AdvSimdScalarTwoRegMiscOpcode::kFcvtms;
+        }
+        break;
+      case 0b11010:
+        // bit23=0: FCVTNS/FCVTNU (nearest even); bit23=1: FCVTPS/FCVTPU (toward +inf).
+        if (size & 0b10) {
+          op = u ? AdvSimdScalarTwoRegMiscOpcode::kFcvtpu
+                 : AdvSimdScalarTwoRegMiscOpcode::kFcvtps;
+        } else {
+          op = u ? AdvSimdScalarTwoRegMiscOpcode::kFcvtnu
+                 : AdvSimdScalarTwoRegMiscOpcode::kFcvtns;
+        }
+        break;
+      case 0b11111:
+        if (u || !(size & 0b10)) { Undefined(); return; }
+        op = AdvSimdScalarTwoRegMiscOpcode::kFrecpx;
+        break;
+      case 0b01000:
+      case 0b01001:
+      case 0b01010:
+      case 0b01011: {
+        // CMGT/CMGE (01000), CMEQ/CMLE (01001), CMLT (01010, U=0), ABS/NEG (01011) #0: D only.
+        if (size != 0b11 || (opcode == 0b01010 && u)) { Undefined(); return; }
+        using O = AdvSimdScalarTwoRegMiscOpcode;
+        static constexpr O kOps[4][2] = {{O::kCmgtZero, O::kCmgeZero},
+                                         {O::kCmeqZero, O::kCmleZero},
+                                         {O::kCmltZero, O::kCmltZero},
+                                         {O::kAbs, O::kNeg}};
+        op = kOps[opcode & 3][u];
+        break;
+      }
+      case 0b01100:
+      case 0b01101:
+      case 0b01110: {
+        // FCMGT/FCMGE (01100), FCMEQ/FCMLE (01101), FCMLT (01110, U=0) #0.0: size=1x.
+        if (!(size & 0b10) || (opcode == 0b01110 && u)) { Undefined(); return; }
+        using O = AdvSimdScalarTwoRegMiscOpcode;
+        static constexpr O kOps[3][2] = {{O::kFcmgtZero, O::kFcmgeZero},
+                                         {O::kFcmeqZero, O::kFcmleZero},
+                                         {O::kFcmltZero, O::kFcmltZero}};
+        op = kOps[opcode - 0b01100][u];
+        break;
+      }
+      case 0b00011:
+        op = u ? AdvSimdScalarTwoRegMiscOpcode::kUsqadd
+               : AdvSimdScalarTwoRegMiscOpcode::kSuqadd;
         break;
       // scalar SQABS / SQNEG / SQXTUN / FCVTXN.
       // Scalar twins of the vector ops at the same opcode bits (00111,
@@ -6625,6 +6705,10 @@ class Decoder {
     } else if (!u && opcode == 0b1011) {
       if (size != 0b01 && size != 0b10) { Undefined(); return; }
       op = AdvSimdScalarXIdxOpcode::kSqdmullScalarIdx;
+    } else if (!u && (opcode == 0b0011 || opcode == 0b0111)) {
+      if (size != 0b01 && size != 0b10) { Undefined(); return; }
+      op = opcode == 0b0011 ? AdvSimdScalarXIdxOpcode::kSqdmlalScalarIdx
+                            : AdvSimdScalarXIdxOpcode::kSqdmlslScalarIdx;
     } else {
       // Genuinely unallocated encodings — raise SIGILL.
       Undefined();
@@ -6679,7 +6763,9 @@ class Decoder {
                 op == AdvSimdScalarXIdxOpcode::kSqrdmlshScalarIdx ||
                 op == AdvSimdScalarXIdxOpcode::kSqdmulhScalarIdx ||
                 op == AdvSimdScalarXIdxOpcode::kSqrdmulhScalarIdx ||
-                op == AdvSimdScalarXIdxOpcode::kSqdmullScalarIdx)) {
+                op == AdvSimdScalarXIdxOpcode::kSqdmullScalarIdx ||
+                op == AdvSimdScalarXIdxOpcode::kSqdmlalScalarIdx ||
+                op == AdvSimdScalarXIdxOpcode::kSqdmlslScalarIdx)) {
       // H form: 8 lanes in Vm.8H, index = H:L:M, Vm restricted to V0..V15.
       rm = Rm4;
       index = static_cast<uint8_t>((H << 2) | (L << 1) | M);
