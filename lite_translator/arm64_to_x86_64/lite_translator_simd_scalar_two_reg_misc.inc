@@ -335,9 +335,9 @@
         else as_.Pslld(copysign, int8_t{31});             // 0x80000000
         as_.Pand(copysign, xn);
         if (is_double) {
-          as_.Movq(gp_half, int64_t{0x3FE0000000000000LL});  // 0.5 (FP64)
-        } else {
-          as_.Movl(gp_half, int32_t{0x3F000000});             // 0.5 (FP32)
+          as_.Movq(gp_half, int64_t{0x3FDFFFFFFFFFFFFFLL});  // pred(0.5) (FP64): 0.5 would
+        } else {                                               // round 0.4999... up to 1
+          as_.Movl(gp_half, int32_t{0x3EFFFFFF});             // pred(0.5) (FP32)
         }
         if (is_double) as_.Movq(half, gp_half);
         else as_.Movd(half, gp_half);
