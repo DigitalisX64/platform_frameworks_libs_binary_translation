@@ -17,11 +17,13 @@
 #include "berberis/interpreter/arm64/interpreter.h"
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <random>
 #include <type_traits>
@@ -3599,20 +3601,10 @@ class Interpreter {
       memcpy(&fn, &state_->cpu.v[rn], 4);
       memcpy(&fm, &state_->cpu.v[rm], 4);
       memcpy(&fa, &state_->cpu.v[ra], 4);
-      float result;
-      if (!o1 && !o0) {
-        // FMADD: Rd = Ra + (Rn * Rm)
-        result = fmaf(fn, fm, fa);
-      } else if (!o1 && o0) {
-        // FMSUB: Rd = Ra - (Rn * Rm) = -(Rn*Rm) + Ra = fma(-Rn, Rm, Ra)
-        result = fmaf(-fn, fm, fa);
-      } else if (o1 && !o0) {
-        // FNMADD: Rd = -(Rn * Rm) - Ra. Not -fma(Rn, Rm, Ra): an exact zero sum must be +0.
-        result = fmaf(-fn, fm, -fa);
-      } else {
-        // FNMSUB: Rd = Rn * Rm - Ra = fma(Rn, Rm, -Ra)
-        result = fmaf(fn, fm, -fa);
-      }
+      // FMADD: Ra + Rn*Rm; FMSUB: Ra - Rn*Rm; FNMADD: -Ra - Rn*Rm (not -fma(): an exact zero
+      // sum must be +0); FNMSUB: -Ra + Rn*Rm.
+      FpCheckFlushedInputs({fn, fm, fa});
+      float result = FpMulAdd(o1 ? -fa : fa, o0 != o1 ? -fn : fn, fm);
       state_->cpu.v[rd] = 0;
       memcpy(&state_->cpu.v[rd], &result, 4);
     } else if (ftype == 0b01) {
@@ -3621,16 +3613,8 @@ class Interpreter {
       memcpy(&fn, &state_->cpu.v[rn], 8);
       memcpy(&fm, &state_->cpu.v[rm], 8);
       memcpy(&fa, &state_->cpu.v[ra], 8);
-      double result;
-      if (!o1 && !o0) {
-        result = fma(fn, fm, fa);
-      } else if (!o1 && o0) {
-        result = fma(-fn, fm, fa);
-      } else if (o1 && !o0) {
-        result = fma(-fn, fm, -fa);
-      } else {
-        result = fma(fn, fm, -fa);
-      }
+      FpCheckFlushedInputs({fn, fm, fa});
+      double result = FpMulAdd(o1 ? -fa : fa, o0 != o1 ? -fn : fn, fm);
       state_->cpu.v[rd] = 0;
       memcpy(&state_->cpu.v[rd], &result, 8);
     } else if (ftype == 0b11) {
@@ -5282,16 +5266,16 @@ class Interpreter {
             memcpy(&b, reinterpret_cast<const uint8_t*>(&src_m) + i * 8, 8);
             memcpy(&d, reinterpret_cast<const uint8_t*>(&dst) + i * 8, 8);
             switch (args.opcode) {
-              case Decoder::AdvSimdThreeSameOpcode::kFaddV: r = a + b; break;
-              case Decoder::AdvSimdThreeSameOpcode::kFsubV: r = a - b; break;
-              case Decoder::AdvSimdThreeSameOpcode::kFmulV: r = a * b; break;
+              case Decoder::AdvSimdThreeSameOpcode::kFaddV: r = FpNaNResult(a + b, {a, b}); break;
+              case Decoder::AdvSimdThreeSameOpcode::kFsubV: r = FpNaNResult(a - b, {a, b}); break;
+              case Decoder::AdvSimdThreeSameOpcode::kFmulV: r = FpNaNResult(a * b, {a, b}); break;
               case Decoder::AdvSimdThreeSameOpcode::kFmulxV:
                 r = FmulxScalar<double>(a, b); break;
               // FMLA/FMLS are FUSED multiply-add (single rounding) per the ARM
               // ARM; `d + a*b` would round twice. Use std::fma so coordinate
               // transforms (matrix*vector via FMLA) match hardware exactly.
-              case Decoder::AdvSimdThreeSameOpcode::kFmlaV: r = std::fma(a, b, d); break;
-              case Decoder::AdvSimdThreeSameOpcode::kFmlsV: r = std::fma(-a, b, d); break;
+              case Decoder::AdvSimdThreeSameOpcode::kFmlaV: r = FpMulAdd(d, a, b); break;
+              case Decoder::AdvSimdThreeSameOpcode::kFmlsV: r = FpMulAdd(d, -a, b); break;
               // FMAX/FMIN/FMAXNM/FMINNM: see FmaxScalar/FminScalar helpers for
               // NaN propagation and +0/-0 sign disambiguation.
               case Decoder::AdvSimdThreeSameOpcode::kFmaxV:
@@ -5302,7 +5286,7 @@ class Interpreter {
                 r = FmaxnmScalar<double>(a, b); break;
               case Decoder::AdvSimdThreeSameOpcode::kFminnmV:
                 r = FminnmScalar<double>(a, b); break;
-              case Decoder::AdvSimdThreeSameOpcode::kFdivV: r = a / b; break;
+              case Decoder::AdvSimdThreeSameOpcode::kFdivV: r = FpNaNResult(a / b, {a, b}); break;
               // FP compare: result is all-ones (bit pattern) on TRUE, zero on FALSE.
               case Decoder::AdvSimdThreeSameOpcode::kFcmeqV: {
                 uint64_t bits = (a == b) ? ~uint64_t{0} : 0;
@@ -5339,15 +5323,15 @@ class Interpreter {
             memcpy(&b, reinterpret_cast<const uint8_t*>(&src_m) + i * 4, 4);
             memcpy(&d, reinterpret_cast<const uint8_t*>(&dst) + i * 4, 4);
             switch (args.opcode) {
-              case Decoder::AdvSimdThreeSameOpcode::kFaddV: r = a + b; break;
-              case Decoder::AdvSimdThreeSameOpcode::kFsubV: r = a - b; break;
-              case Decoder::AdvSimdThreeSameOpcode::kFmulV: r = a * b; break;
+              case Decoder::AdvSimdThreeSameOpcode::kFaddV: r = FpNaNResult(a + b, {a, b}); break;
+              case Decoder::AdvSimdThreeSameOpcode::kFsubV: r = FpNaNResult(a - b, {a, b}); break;
+              case Decoder::AdvSimdThreeSameOpcode::kFmulV: r = FpNaNResult(a * b, {a, b}); break;
               case Decoder::AdvSimdThreeSameOpcode::kFmulxV:
                 r = FmulxScalar<float>(a, b); break;
               // FUSED multiply-add (single rounding) per the ARM ARM — std::fma,
               // not `d + a*b` (which rounds twice).
-              case Decoder::AdvSimdThreeSameOpcode::kFmlaV: r = std::fma(a, b, d); break;
-              case Decoder::AdvSimdThreeSameOpcode::kFmlsV: r = std::fma(-a, b, d); break;
+              case Decoder::AdvSimdThreeSameOpcode::kFmlaV: r = FpMulAdd(d, a, b); break;
+              case Decoder::AdvSimdThreeSameOpcode::kFmlsV: r = FpMulAdd(d, -a, b); break;
               case Decoder::AdvSimdThreeSameOpcode::kFmaxV:
                 r = FmaxScalar<float>(a, b); break;
               case Decoder::AdvSimdThreeSameOpcode::kFminV:
@@ -5356,7 +5340,7 @@ class Interpreter {
                 r = FmaxnmScalar<float>(a, b); break;
               case Decoder::AdvSimdThreeSameOpcode::kFminnmV:
                 r = FminnmScalar<float>(a, b); break;
-              case Decoder::AdvSimdThreeSameOpcode::kFdivV: r = a / b; break;
+              case Decoder::AdvSimdThreeSameOpcode::kFdivV: r = FpNaNResult(a / b, {a, b}); break;
               case Decoder::AdvSimdThreeSameOpcode::kFcmeqV: {
                 uint32_t bits = (a == b) ? 0xFFFFFFFFu : 0;
                 memcpy(&r, &bits, 4); break;
@@ -5447,7 +5431,7 @@ class Interpreter {
           result = -src;
           break;
         case 0b000011:  // FSQRT
-          result = std::sqrt(src);
+          result = FpNaNResult(FpSqrt(src), {src});
           break;
         case 0b000101: {  // FCVT Dd, Sn (single -> double)
           double d = static_cast<double>(src);
@@ -5518,7 +5502,7 @@ class Interpreter {
           result = -src;
           break;
         case 0b000011:  // FSQRT
-          result = std::sqrt(src);
+          result = FpNaNResult(FpSqrt(src), {src});
           break;
         case 0b000100: {  // FCVT Sd, Dn (double -> single)
           float f = static_cast<float>(src);
@@ -5678,13 +5662,14 @@ class Interpreter {
       float src_n, src_m;
       memcpy(&src_n, &state_->cpu.v[args.rn], 4);
       memcpy(&src_m, &state_->cpu.v[args.rm], 4);
+      FpCheckFlushedInputs({src_n, src_m});
       float result;
 
       switch (opcode) {
-        case 0b0000: result = src_n * src_m; break;       // FMUL
-        case 0b0001: result = src_n / src_m; break;       // FDIV
-        case 0b0010: result = src_n + src_m; break;       // FADD
-        case 0b0011: result = src_n - src_m; break;       // FSUB
+        case 0b0000: result = FpNaNResult(src_n * src_m, {src_n, src_m}); break;  // FMUL
+        case 0b0001: result = FpNaNResult(src_n / src_m, {src_n, src_m}); break;  // FDIV
+        case 0b0010: result = FpNaNResult(src_n + src_m, {src_n, src_m}); break;  // FADD
+        case 0b0011: result = FpNaNResult(src_n - src_m, {src_n, src_m}); break;  // FSUB
         // ARM FMAX differs from libm fmax in NaN handling
         // (any-NaN -> default NaN, not other-operand) and in +0/-0
         // disambiguation. See FmaxScalar/FminScalar/etc.
@@ -5703,13 +5688,14 @@ class Interpreter {
       double src_n, src_m;
       memcpy(&src_n, &state_->cpu.v[args.rn], 8);
       memcpy(&src_m, &state_->cpu.v[args.rm], 8);
+      FpCheckFlushedInputs({src_n, src_m});
       double result;
 
       switch (opcode) {
-        case 0b0000: result = src_n * src_m; break;       // FMUL
-        case 0b0001: result = src_n / src_m; break;       // FDIV
-        case 0b0010: result = src_n + src_m; break;       // FADD
-        case 0b0011: result = src_n - src_m; break;       // FSUB
+        case 0b0000: result = FpNaNResult(src_n * src_m, {src_n, src_m}); break;  // FMUL
+        case 0b0001: result = FpNaNResult(src_n / src_m, {src_n, src_m}); break;  // FDIV
+        case 0b0010: result = FpNaNResult(src_n + src_m, {src_n, src_m}); break;  // FADD
+        case 0b0011: result = FpNaNResult(src_n - src_m, {src_n, src_m}); break;  // FSUB
         // see comment above (single-precision arm).
         case 0b0100: result = FmaxScalar<double>(src_n, src_m); break;    // FMAX
         case 0b0101: result = FminScalar<double>(src_n, src_m); break;    // FMIN
@@ -7261,61 +7247,44 @@ class Interpreter {
       // and signed-zero semantics), then narrows the result back via
       // FpSingleToHalf — the same round-trip used elsewhere for FP16
       // max/min (e.g. the FP16 three-same FMAX/FMIN arm).
-      // Reduction order is unspecified by ARM; FP max/min is
-      // associative across the non-NaN/NaN axis, so a linear sweep
-      // produces the architecturally-required result.
+      // Arm ARM Reduce(): a pairwise tree, op(Reduce(low half), Reduce(high half)). The order
+      // matters for NaNs: FMAXNMV(0, 2, 3, sNaN) = FMAXNM(2, qNaN) = 2.
       case Decoder::AdvSimdTwoRegMiscOpcode::kFmaxv:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFminv:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFmaxnmv:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFminnmv: {
-        bool is_max = (args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFmaxv ||
-                       args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFmaxnmv);
-        bool is_nm = (args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFmaxnmv ||
-                      args.opcode == Decoder::AdvSimdTwoRegMiscOpcode::kFminnmv);
-        if (args.is_fp16) {
-          // .4H (Q=0) / .8H (Q=1) form: reduce 4 or 8 half lanes. Promote
-          // to FP32 for the reduction (FP16 -> FP32 is exact and preserves
-          // NaN); narrow the final accumulator back to FP16. The lane
-          // count comes from Q directly — args.size carries "o sz" for
-          // these opcodes, not an element width.
-          const uint8_t fp16_lanes = args.q ? 8 : 4;
-          uint16_t acc_h;
-          memcpy(&acc_h, reinterpret_cast<const uint8_t*>(&src), 2);
-          float acc = FpHalfToSingle(acc_h);
-          for (uint8_t i = 1; i < fp16_lanes; i++) {
-            uint16_t a_h;
-            memcpy(&a_h, reinterpret_cast<const uint8_t*>(&src) + i * 2, 2);
-            float a = FpHalfToSingle(a_h);
-            float b = acc;
-            if (is_nm) {
-              acc = is_max ? FmaxnmScalar<float>(a, b) : FminnmScalar<float>(a, b);
-            } else {
-              acc = is_max ? FmaxScalar<float>(a, b) : FminScalar<float>(a, b);
+        using O = Decoder::AdvSimdTwoRegMiscOpcode;
+        // FP16 lanes are promoted to FP32 (exact, NaN-preserving) and the result narrowed back.
+        // args.size carries "o sz" here, so the lane count comes from Q / is_fp16.
+        const uint8_t lanes = args.is_fp16 ? (args.q ? 8 : 4) : 4;
+        float v[8];
+        for (uint8_t i = 0; i < lanes; i++) {
+          if (args.is_fp16) {
+            uint16_t h;
+            memcpy(&h, reinterpret_cast<const uint8_t*>(&src) + i * 2, 2);
+            v[i] = FpHalfToSingle(h);
+          } else {
+            memcpy(&v[i], reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
+          }
+        }
+        for (uint8_t n = lanes; n > 1; n /= 2) {
+          for (uint8_t i = 0; i < n / 2; i++) {
+            float a = v[2 * i], b = v[2 * i + 1];
+            switch (args.opcode) {
+              case O::kFmaxv: v[i] = FmaxScalar<float>(a, b); break;
+              case O::kFminv: v[i] = FminScalar<float>(a, b); break;
+              case O::kFmaxnmv: v[i] = FmaxnmScalar<float>(a, b); break;
+              default: v[i] = FminnmScalar<float>(a, b); break;
             }
           }
-          uint16_t out_h = FpSingleToHalf(acc);
-          result = 0;
-          memcpy(reinterpret_cast<uint8_t*>(&result), &out_h, 2);
-          break;
         }
-        // .4S form.
-        float acc;
-        memcpy(&acc, reinterpret_cast<const uint8_t*>(&src), 4);
-        for (uint8_t i = 1; i < 4; i++) {
-          float a;
-          memcpy(&a, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
-          float b = acc;
-          // FmaxScalar/etc. handle NaN propagation and +0/-0 sign disambiguation.
-          if (is_nm) {
-            acc = is_max ? FmaxnmScalar<float>(a, b) : FminnmScalar<float>(a, b);
-          } else {
-            acc = is_max ? FmaxScalar<float>(a, b) : FminScalar<float>(a, b);
-          }
-        }
-        uint32_t out_bits;
-        memcpy(&out_bits, &acc, 4);
         result = 0;
-        memcpy(reinterpret_cast<uint8_t*>(&result), &out_bits, 4);
+        if (args.is_fp16) {
+          uint16_t out_h = FpSingleToHalf(v[0]);
+          memcpy(&result, &out_h, 2);
+        } else {
+          memcpy(&result, &v[0], 4);
+        }
         break;
       }
 
@@ -7630,12 +7599,12 @@ class Interpreter {
           if (fp_esize == 4) {
             float f;
             memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
-            float r = __builtin_sqrtf(f);
+            float r = FpNaNResult(FpSqrt(f), {f});
             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &r, 4);
           } else {
             double d;
             memcpy(&d, reinterpret_cast<const uint8_t*>(&src) + i * 8, 8);
-            double r = __builtin_sqrt(d);
+            double r = FpNaNResult(FpSqrt(d), {d});
             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 8, &r, 8);
           }
         }
@@ -9732,6 +9701,93 @@ class Interpreter {
   static uint64_t FpProcessNaN32(uint32_t x) { return x | 0x00400000u; }
   static uint64_t FpProcessNaN64(uint64_t x) { return x | (uint64_t{1} << 51); }
 
+  template <typename F>
+  using FpBitsOf = std::conditional_t<sizeof(F) == 4, uint32_t, uint64_t>;
+
+  template <typename F>
+  static bool FpIsQuietNaN(F x) {
+    return x != x && (std::bit_cast<FpBitsOf<F>>(x) >> (sizeof(F) == 4 ? 22 : 51)) & 1;
+  }
+
+  // Arm ARM FPProcessNaNs: the first signalling NaN operand (quieted, IOC), else the first quiet
+  // NaN operand, else the default NaN; under FPCR.DN always the default NaN. Arm's default NaN is
+  // positive (x86's is negative).
+  template <typename F>
+  F FpProcessNaNs(std::initializer_list<F> ops) {
+    using U = FpBitsOf<F>;
+    constexpr U kQuiet = U{1} << (sizeof(F) == 4 ? 22 : 51);
+    constexpr U kDefault = sizeof(F) == 4 ? U{0x7fc00000} : U{0x7ff8} << 48;
+    U out = kDefault;
+    bool have = false;
+    for (F x : ops) {
+      if (x != x && !(std::bit_cast<U>(x) & kQuiet)) {
+        out = std::bit_cast<U>(x) | kQuiet;
+        state_->cpu.emulated_fpsr |= 1u;  // IOC
+        have = true;
+        break;
+      }
+    }
+    for (F x : ops) {
+      if (!have && x != x) {
+        out = std::bit_cast<U>(x);
+        have = true;
+      }
+    }
+    if (state_->cpu.cached_fpcr & (1u << 25)) out = kDefault;  // FPCR.DN
+    return std::bit_cast<F>(out);
+  }
+
+  // Hardware sqrt that cannot be eliminated when x < 0: clang -fno-trapping-math
+  // otherwise folds FpNaNResult(std::sqrt(x), {x}) on the x < 0 branch directly
+  // into FpProcessNaNs without executing sqrtss/sqrtsd, dropping MXCSR.IE (FPSR.IOC).
+  template <typename F>
+  static F FpSqrt(F x) {
+    F r;
+#if defined(__x86_64__)
+    if constexpr (sizeof(F) == 4) {
+      asm volatile("sqrtss %1, %0" : "=x"(r) : "x"(x));
+    } else {
+      asm volatile("sqrtsd %1, %0" : "=x"(r) : "x"(x));
+    }
+#else
+    volatile F vx = x;
+    r = std::sqrt(vx);
+#endif
+    return r;
+  }
+
+  // A host result `r` of an operation on `ops`, with Arm's NaN result if it is a NaN.
+  template <typename F>
+  F FpNaNResult(F r, std::initializer_list<F> ops) {
+    return r == r ? r : FpProcessNaNs(ops);
+  }
+
+  // Arm ARM FPMulAdd: addend + op1*op2 with one rounding. (Inf*0)+qNaN is the default NaN.
+  template <typename F>
+  F FpMulAdd(F addend, F op1, F op2) {
+    F r = std::fma(op1, op2, addend);
+    if (r == r) return r;
+    bool inf_times_zero = (std::isinf(op1) && op2 == F{0}) || (op1 == F{0} && std::isinf(op2));
+    if (FpIsQuietNaN(addend) && inf_times_zero && op1 == op1 && op2 == op2) {
+      state_->cpu.emulated_fpsr |= 1u;  // IOC
+      return FpProcessNaNs<F>({});
+    }
+    return FpProcessNaNs({addend, op1, op2});
+  }
+
+  // Under FPCR.FZ Arm flushes denormal inputs and raises IDC; the host (DAZ) flushes silently.
+  template <typename F>
+  void FpCheckFlushedInputs(std::initializer_list<F> ops) {
+    if (!(state_->cpu.cached_fpcr & (1u << 24))) return;
+    using U = FpBitsOf<F>;
+    constexpr int kFracBits = sizeof(F) == 4 ? 23 : 52;
+    constexpr U kExp = (sizeof(F) == 4 ? U{0xff} : U{0x7ff}) << kFracBits;
+    for (F x : ops) {  // bits, not fpclassify: under host DAZ a denormal compares as zero
+      U u = std::bit_cast<U>(x);
+      if (!(u & kExp) && (u & ((U{1} << kFracBits) - 1))) state_->cpu.emulated_fpsr |= 1u << 7;
+    }
+  }
+
   // FPSR.QC: cumulative saturation flag, set by every saturating integer op that saturates.
   void SetFpsrQc() { state_->cpu.emulated_fpsr |= uint32_t{1} << 27; }
 
@@ -10324,10 +10380,8 @@ class Interpreter {
   //                    both-NaN input -> default NaN.
   // The +0/-0 disambiguation is the same in both families.
   template <typename FpType>
-  static FpType FmaxScalar(FpType a, FpType b) {
-    if (std::isnan(a) || std::isnan(b)) {
-      return std::numeric_limits<FpType>::quiet_NaN();
-    }
+  FpType FmaxScalar(FpType a, FpType b) {
+    if (std::isnan(a) || std::isnan(b)) return FpProcessNaNs({a, b});
     if (a == FpType{0} && b == FpType{0}) {
       return std::signbit(a) ? b : a;
     }
@@ -10335,42 +10389,30 @@ class Interpreter {
   }
 
   template <typename FpType>
-  static FpType FminScalar(FpType a, FpType b) {
-    if (std::isnan(a) || std::isnan(b)) {
-      return std::numeric_limits<FpType>::quiet_NaN();
-    }
+  FpType FminScalar(FpType a, FpType b) {
+    if (std::isnan(a) || std::isnan(b)) return FpProcessNaNs({a, b});
     if (a == FpType{0} && b == FpType{0}) {
       return std::signbit(a) ? a : b;
     }
     return a < b ? a : b;
   }
 
+  // Arm ARM FPMaxNum/FPMinNum: a quiet NaN facing a non-quiet-NaN operand loses (becomes
+  // -Inf/+Inf); everything else, signalling NaNs included, follows FMAX/FMIN.
   template <typename FpType>
-  static FpType FmaxnmScalar(FpType a, FpType b) {
-    if (std::isnan(a)) {
-      return std::isnan(b) ? std::numeric_limits<FpType>::quiet_NaN() : b;
+  FpType FmaxnmScalar(FpType a, FpType b) {
+    if (FpIsQuietNaN(a) != FpIsQuietNaN(b)) {
+      (FpIsQuietNaN(a) ? a : b) = -std::numeric_limits<FpType>::infinity();
     }
-    if (std::isnan(b)) {
-      return a;
-    }
-    if (a == FpType{0} && b == FpType{0}) {
-      return std::signbit(a) ? b : a;
-    }
-    return a > b ? a : b;
+    return FmaxScalar(a, b);
   }
 
   template <typename FpType>
-  static FpType FminnmScalar(FpType a, FpType b) {
-    if (std::isnan(a)) {
-      return std::isnan(b) ? std::numeric_limits<FpType>::quiet_NaN() : b;
+  FpType FminnmScalar(FpType a, FpType b) {
+    if (FpIsQuietNaN(a) != FpIsQuietNaN(b)) {
+      (FpIsQuietNaN(a) ? a : b) = std::numeric_limits<FpType>::infinity();
     }
-    if (std::isnan(b)) {
-      return a;
-    }
-    if (a == FpType{0} && b == FpType{0}) {
-      return std::signbit(a) ? a : b;
-    }
-    return a < b ? a : b;
+    return FminScalar(a, b);
   }
 
   static float FpHalfToSingle(uint16_t h) {
