@@ -729,7 +729,8 @@ void HeavyOptimizerFrontend::AddFusedCondBranchEntries() {
     }
     auto* jump = static_cast<const PseudoJump*>(last_insn);
     if (jump->kind() == PseudoJump::Kind::kSyscall ||
-        jump->kind() == PseudoJump::Kind::kExitGeneratedCode) {
+        jump->kind() == PseudoJump::Kind::kExitGeneratedCode ||
+        jump->kind() == PseudoJump::Kind::kInterpret) {
       continue;
     }
     jump_targets.insert(jump->target());
@@ -2693,7 +2694,8 @@ void HeavyOptimizerFrontend::ResolveJumps() {
 
     auto* jump = static_cast<const PseudoJump*>(last_insn);
     if (jump->kind() == PseudoJump::Kind::kSyscall ||
-        jump->kind() == PseudoJump::Kind::kExitGeneratedCode) {
+        jump->kind() == PseudoJump::Kind::kExitGeneratedCode ||
+        jump->kind() == PseudoJump::Kind::kInterpret) {
       // Syscall or generated-code exit must always exit the region.
       continue;
     }
@@ -4641,7 +4643,7 @@ void HeavyOptimizerFrontend::FpIntConversion(const Decoder::FpIntConvArgs& args)
 // FSQRT, FRINT*, FCVT (precision change) are lowered below (SQRTSS/SQRTSD,
 // ROUNDSS/ROUNDSD, CVTSS2SD/CVTSD2SS). BFCVT, FCVT-to-half (F16C), FP16, and
 // ftype=10 still bail: their SSE ops are not allowlisted for the ARM64 backend.
-void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
+void HeavyOptimizerFrontend::FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
   if (!success()) {
     return;
   }
@@ -5010,7 +5012,7 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
 // FMUL/FDIV/FADD/FSUB, FMAX/FMIN/FMAXNM/FMINNM (opcode 0b0100..0b0111), and
 // FNMUL (0b1000) are wired here. FP16 (ftype=0b11) and the reserved ftype=0b10
 // bail: their intrinsics/SSE ops are not available in this tier.
-void HeavyOptimizerFrontend::FpDataProc2(const Decoder::FpDataProc2Args& args) {
+void HeavyOptimizerFrontend::FpDataProc2Lowering(const Decoder::FpDataProc2Args& args) {
   if (!success()) {
     return;
   }
@@ -6617,7 +6619,7 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitArmFpMinMax(FpReg
 //     Handled in a self-contained pre-switch block (result register varies).
 // Everything else (saturating, shifts, polynomial, FP, pairwise, widening,
 // CMTST, etc.) bails to the lite translator/interpreter.
-void HeavyOptimizerFrontend::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args) {
+void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args) {
   if (!success()) {
     return;
   }
@@ -9665,7 +9667,7 @@ void HeavyOptimizerFrontend::AdvSimdSingleStruct(const Decoder::AdvSimdSingleStr
 // same way AdvSimdThreeSame does. Every other opcode bails to the lite tier
 // (UndefinedReturningVoid) — emit NOTHING before a bail. Q=0 upper-half zeroing
 // is handled by SetVRegFull. The lowerings match lite_translator.h exactly.
-void HeavyOptimizerFrontend::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& args) {
+void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwoRegMiscArgs& args) {
   if (!success()) {
     return;
   }
@@ -13382,7 +13384,7 @@ HeavyOptimizerFrontend::FpRegister HeavyOptimizerFrontend::EmitFpPairwiseMinMaxF
   return corr;
 }
 
-void HeavyOptimizerFrontend::AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseArgs& args) {
+void HeavyOptimizerFrontend::AdvSimdScalarPairwiseLowering(const Decoder::AdvSimdScalarPairwiseArgs& args) {
   if (!success()) {
     return;
   }
@@ -16444,5 +16446,145 @@ __uint128_t HeavyOptimizerFrontend::ExpandSimdModifiedImmJit(uint8_t op, uint8_t
   if (q) result |= static_cast<__uint128_t>(imm64) << 64;
   return result;
 }
+
+Register HeavyOptimizerFrontend::TestNaNMask(SimdReg nan_mask, int bytes) {
+  Register low = std::get<0>(Gen<x86_64::MovqRegXReg>(nan_mask.machine_reg()));
+  if (bytes == 4) return std::get<0>(Gen<x86_64::TestlRegReg>(low, low));
+  if (bytes == 16) {
+    Register high = std::get<0>(Gen<x86_64::PextrqRegXRegImm>(nan_mask.machine_reg(), int8_t{1}));
+    Gen<x86_64::OrqRegReg>(low, high);
+  }
+  return std::get<0>(Gen<x86_64::TestqRegReg>(low, low));
+}
+
+void HeavyOptimizerFrontend::FpNaNGuardSources(std::initializer_list<uint8_t> srcs,
+                                               bool is_double,
+                                               int lanes) {
+  if (!success()) {
+    return;
+  }
+  FpRegister any = AllocTempSimdReg();
+  bool first = true;
+  for (uint8_t src : srcs) {
+    FpRegister x = first ? any : AllocTempSimdReg();
+    builder_.GenGetSimd<16>(x.machine_reg(), GetVRegOffset(src));
+    if (is_double) {
+      builder_.Gen<x86_64::CmpunordpdXRegXReg>(x.machine_reg(), x.machine_reg());
+    } else {
+      builder_.Gen<x86_64::CmpunordpsXRegXReg>(x.machine_reg(), x.machine_reg());
+    }
+    if (!first) builder_.Gen<x86_64::PorXRegXReg>(any.machine_reg(), x.machine_reg());
+    first = false;
+  }
+  Register flags = TestNaNMask(any, lanes * (is_double ? 8 : 4));
+  auto* ir = builder_.ir();
+  auto* cur_bb = builder_.bb();
+  MachineBasicBlock* exit_bb = ir->NewBasicBlock();
+  MachineBasicBlock* cont_bb = ir->NewBasicBlock();
+  ir->AddEdge(cur_bb, exit_bb);
+  ir->AddEdge(cur_bb, cont_bb);
+  builder_.Gen<PseudoCondBranch>(x86_64::Assembler::Condition::kNotZero, exit_bb, cont_bb, flags);
+  builder_.StartBasicBlock(exit_bb);
+  builder_.Gen<PseudoJump>(GetInsnAddr(), PseudoJump::Kind::kInterpret);
+  builder_.StartBasicBlock(cont_bb);
+}
+
+void HeavyOptimizerFrontend::FpNaNGuardResult(uint8_t rd, bool is_double) {
+  if (!success()) {
+    return;
+  }
+  const int32_t off = GetVRegOffset(rd);
+  FpRegister mask = AllocTempSimdReg();
+  builder_.GenGetSimd<16>(mask.machine_reg(), off);
+  if (is_double) {
+    builder_.Gen<x86_64::CmpunordpdXRegXReg>(mask.machine_reg(), mask.machine_reg());
+  } else {
+    builder_.Gen<x86_64::CmpunordpsXRegXReg>(mask.machine_reg(), mask.machine_reg());
+  }
+  Register flags = TestNaNMask(mask, 16);  // lanes rd's instruction does not write are zero
+  auto* ir = builder_.ir();
+  auto* cur_bb = builder_.bb();
+  MachineBasicBlock* fix_bb = ir->NewBasicBlock();
+  MachineBasicBlock* cont_bb = ir->NewBasicBlock();
+  ir->AddEdge(cur_bb, fix_bb);
+  ir->AddEdge(cur_bb, cont_bb);
+  builder_.Gen<PseudoCondBranch>(x86_64::Assembler::Condition::kNotZero, fix_bb, cont_bb, flags);
+  builder_.StartBasicBlock(fix_bb);
+  // Lanes equal to x86's default NaN (FP32 0xFFC00000, FP64 0xFFF8000000000000) get their sign
+  // cleared: Arm's default NaN.
+  FpRegister value = AllocTempSimdReg();
+  builder_.GenGetSimd<16>(value.machine_reg(), off);
+  FpRegister dn = AllocOnesSimdReg();
+  if (is_double) {
+    builder_.Gen<x86_64::PsllqXRegImm>(dn.machine_reg(), int8_t{51});
+    builder_.Gen<x86_64::PcmpeqdXRegXReg>(dn.machine_reg(), value.machine_reg());
+    FpRegister swapped = AllocTempSimdReg();
+    builder_.Gen<x86_64::PshufdXRegXRegImm>(swapped.machine_reg(), dn.machine_reg(), int8_t{0b10'11'00'01});
+    builder_.Gen<x86_64::PandXRegXReg>(dn.machine_reg(), swapped.machine_reg());
+    builder_.Gen<x86_64::PsllqXRegImm>(dn.machine_reg(), int8_t{63});
+  } else {
+    builder_.Gen<x86_64::PslldXRegImm>(dn.machine_reg(), int8_t{22});
+    builder_.Gen<x86_64::PcmpeqdXRegXReg>(dn.machine_reg(), value.machine_reg());
+    builder_.Gen<x86_64::PslldXRegImm>(dn.machine_reg(), int8_t{31});
+  }
+  builder_.Gen<x86_64::PandnXRegXReg>(dn.machine_reg(), value.machine_reg());
+  builder_.Gen<x86_64::MovdqaOpXReg>({.base = x86_64::kMachineRegRBP, .disp = off}, dn.machine_reg());
+  ir->AddEdge(fix_bb, cont_bb);
+  builder_.Gen<PseudoBranch>(cont_bb);
+  builder_.StartBasicBlock(cont_bb);
+}
+
+static int FpLanes(bool q, bool is_double) { return q ? (is_double ? 2 : 4) : (is_double ? 1 : 2); }
+
+void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
+  FpDataProc1Lowering(args);
+  if (args.opcode == 0b000011 && args.ftype <= 0b01) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FSQRT
+}
+
+
+void HeavyOptimizerFrontend::FpDataProc2(const Decoder::FpDataProc2Args& args) {
+  if (args.ftype > 0b01) return FpDataProc2Lowering(args);
+  if (args.opcode >= 0b0100 && args.opcode <= 0b0111) {  // FMAX, FMIN, FMAXNM, FMINNM
+    FpNaNGuardSources({args.rn, args.rm}, args.ftype == 0b01, 1);
+  }
+  FpDataProc2Lowering(args);
+  if (args.opcode == 0b0001) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FDIV
+}
+
+
+void HeavyOptimizerFrontend::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args) {
+  using O = Decoder::AdvSimdThreeSameOpcode;
+  const O op = args.opcode;
+  const bool min_max = op == O::kFmaxV || op == O::kFminV || op == O::kFmaxnmV ||
+                       op == O::kFminnmV || op == O::kFmaxpV || op == O::kFminpV ||
+                       op == O::kFmaxnmpV || op == O::kFminnmpV;
+  if (args.is_fp16 || (!min_max && op != O::kFdivV)) return AdvSimdThreeSameLowering(args);
+  const bool is_double = args.size & 1;
+  if (min_max) FpNaNGuardSources({args.rn, args.rm}, is_double, FpLanes(args.q, is_double));
+  AdvSimdThreeSameLowering(args);
+  if (op == O::kFdivV) FpNaNGuardResult(args.rd, is_double);
+}
+
+void HeavyOptimizerFrontend::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& args) {
+  using O = Decoder::AdvSimdTwoRegMiscOpcode;
+  const bool across_min_max = args.opcode == O::kFmaxv || args.opcode == O::kFminv ||
+                             args.opcode == O::kFmaxnmv || args.opcode == O::kFminnmv;
+  if (across_min_max && !args.is_fp16) FpNaNGuardSources({args.rn}, /*is_double=*/false, 4);  // .4S
+  AdvSimdTwoRegMiscLowering(args);
+  if (args.opcode == O::kFsqrtV && !args.is_fp16) FpNaNGuardResult(args.rd, args.size & 1);
+}
+
+
+
+
+void HeavyOptimizerFrontend::AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseArgs& args) {
+  using O = Decoder::AdvSimdScalarPairwiseOpcode;
+  if (args.opcode == O::kAddp || args.opcode == O::kFaddpScalar || args.is_fp16) {
+    return AdvSimdScalarPairwiseLowering(args);
+  }
+  FpNaNGuardSources({args.rn}, args.size & 1, 2);
+  AdvSimdScalarPairwiseLowering(args);
+}
+
 
 }  // namespace berberis

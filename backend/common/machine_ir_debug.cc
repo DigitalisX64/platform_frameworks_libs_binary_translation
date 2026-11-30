@@ -167,6 +167,11 @@ std::string PseudoJump::GetDebugString() const {
     case Kind::kExitGeneratedCode:
       suffix = "_EXIT_GEN_CODE";
       break;
+    // region digitalis
+    case Kind::kInterpret:
+      suffix = "_TO_INTERPRETER";
+      break;
+    // endregion
   }
   if (IsConfigFlagSet(kDeterministicTracing)) {
     return StringPrintf("PSEUDO_JUMP%s <ADDR STRIPPED>", suffix);
