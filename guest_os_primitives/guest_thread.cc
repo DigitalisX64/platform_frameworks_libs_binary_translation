@@ -194,6 +194,13 @@ GlibcHostPthreadMap& GlibcHostPthreads() {
   return *g_glibc_host_pthreads;
 }
 
+// The bionic_tls of a record GetGlibcHostPthreadRecord maps, with its libgen_buffers right behind it,
+// as bionic's __allocate_temp_bionic_tls lays them out: the guest's dirname() and basename() write
+// to libgen_buffers_ptr.
+size_t GlibcHostBionicTlsSize() {
+  return AlignUpPageSize(sizeof(bionic_tls) + sizeof(libgen_buffers));
+}
+
 // May run in a signal handler (AttachCurrentThread), so keep errno.
 bool HostThreadGone(const pthread_internal_t* record) {
   const int32_t saved_errno = errno;
@@ -212,7 +219,7 @@ GlibcHostPthreadMap::iterator EraseIfUnused(GlibcHostPthreadMap::iterator it) {
     if (!HostThreadGone(record)) {
       return std::next(it);
     }
-    MunmapOrDie(record->bionic_tls, AlignUpPageSize(sizeof(bionic_tls)));
+    MunmapOrDie(record->bionic_tls, GlibcHostBionicTlsSize());
     MunmapOrDie(record, AlignUpPageSize(sizeof(pthread_internal_t)));
   }
   return GlibcHostPthreads().erase(it);
@@ -550,8 +557,10 @@ void* GuestThread::GetGlibcHostPthreadRecord() {
         auto* new_record = static_cast<pthread_internal_t*>(
             MmapOrDie(AlignUpPageSize(sizeof(pthread_internal_t))));
         new_record->tid = GettidSyscall();
-        new_record->bionic_tls =
-            static_cast<bionic_tls*>(MmapOrDie(AlignUpPageSize(sizeof(bionic_tls))));
+        auto* tls = static_cast<bionic_tls*>(MmapOrDie(GlibcHostBionicTlsSize()));
+        tls->libgen_buffers_ptr =
+            reinterpret_cast<libgen_buffers*>(reinterpret_cast<char*>(tls) + sizeof(bionic_tls));
+        new_record->bionic_tls = tls;
         record = new_record;
         AddGlibcHostPthread(record, pthread_self(), true, joinable_guest_pthread_);
       }
