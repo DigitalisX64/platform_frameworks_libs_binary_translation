@@ -515,6 +515,8 @@ void GuestThread::InitStaticTls() {
   memcpy(static_tls_, g_static_tls_config.init_img, g_static_tls_config.size);
   void** tls =
       reinterpret_cast<void**>(reinterpret_cast<char*>(static_tls_) + g_static_tls_config.tpoff);
+  tls[g_static_tls_config.tls_slot_thread_id] = GetTls()[TLS_SLOT_THREAD_ID];
+  tls[g_static_tls_config.tls_slot_bionic_tls] = GetTls()[TLS_SLOT_BIONIC_TLS];
   // region digitalis
   // On a glibc host running the translator under a bionic compatibility layer,
   // TLS_SLOT_THREAD_ID (%fs+0x08) is glibc's DTV pointer rather than a
@@ -526,11 +528,9 @@ void GuestThread::InitStaticTls() {
   if (IsConfigFlagSet(kGlibcHostThreadIdHandoff)) {
     auto* record = static_cast<pthread_internal_t*>(GetGlibcHostPthreadRecord());
     tls[g_static_tls_config.tls_slot_thread_id] = record;
-    tls[g_static_tls_config.tls_slot_bionic_tls] =
-        record->bionic_tls != nullptr ? record->bionic_tls : GetTls()[TLS_SLOT_BIONIC_TLS];
-  } else {
-    tls[g_static_tls_config.tls_slot_thread_id] = GetTls()[TLS_SLOT_THREAD_ID];
-    tls[g_static_tls_config.tls_slot_bionic_tls] = GetTls()[TLS_SLOT_BIONIC_TLS];
+    if (record->bionic_tls != nullptr) {
+      tls[g_static_tls_config.tls_slot_bionic_tls] = record->bionic_tls;
+    }
   }
   // endregion
   GetTls()[TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE] = GetThreadStateStorage(*state_);

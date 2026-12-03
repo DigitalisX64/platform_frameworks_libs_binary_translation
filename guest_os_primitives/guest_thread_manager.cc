@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+// region digitalis
 #include <limits.h>  // PTHREAD_DESTRUCTOR_ITERATIONS
+// endregion
 #include <pthread.h>
 #include <sys/types.h>  // pid_t
 #include <cstddef>      // size_t
@@ -38,7 +40,9 @@ namespace {
 
 GuestThreadExitListenerFn g_guest_thread_exit_listener = nullptr;
 
+// region digitalis
 void GuestThreadDtor(void* arg) {
+// endregion
   // TLS cache was cleared by pthread_exit.
   // region digitalis
   // b/280671643: postpone detach to the last pthread destructor iteration. Guest key destructors

@@ -56,7 +56,6 @@
 #include "native_bridge_support/linker/static_tls_config.h"
 
 #include "private/CFIShadow.h"  // kLibraryAlignment
-#include "private/bionic_tls.h"  // __get_tls, TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE
 
 #include "app_process.h"
 #include "guest_loader_impl.h"

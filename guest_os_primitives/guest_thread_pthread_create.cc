@@ -19,7 +19,9 @@
 #include <pthread.h>
 #include <semaphore.h>
 
+// region digitalis
 #include "berberis/base/config_globals.h"
+// endregion
 #include "berberis/guest_state/guest_addr.h"
 
 #include "guest_thread_pthread_create.h"

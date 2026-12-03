@@ -17,7 +17,9 @@
 #ifndef BERBERIS_GUEST_OS_PRIMITIVES_GUEST_THREAD_MANAGER_H_
 #define BERBERIS_GUEST_OS_PRIMITIVES_GUEST_THREAD_MANAGER_H_
 
+// region digitalis
 #include <pthread.h>  // pthread_t
+// endregion
 
 #include "berberis/guest_os_primitives/guest_thread.h"
 
