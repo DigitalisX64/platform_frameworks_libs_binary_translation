@@ -31,7 +31,6 @@ namespace berberis {
 
 namespace {
 
-// region digitalis
 // b/280671643: a pthread key created after the guest thread key gets its destructor called after
 // GuestThreadDtor in the same round. The guest thread must still be attached then.
 
@@ -107,7 +106,6 @@ TEST(GuestThreadManager, GlibcHostPthreadRecordSurvivesReattach) {
   EXPECT_EQ(first[0], first[1]);
   EXPECT_EQ(second[0], second[1]);
 }
-// endregion
 
 }  // namespace
 
