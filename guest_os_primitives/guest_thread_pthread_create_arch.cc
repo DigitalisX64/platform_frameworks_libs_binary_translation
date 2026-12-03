@@ -18,7 +18,9 @@
 #include <semaphore.h>
 
 #include "berberis/base/checks.h"
+// region digitalis
 #include "berberis/base/config_globals.h"
+// endregion
 #include "berberis/base/host_signal.h"  // RTSigprocmaskSyscallOrDie
 #include "berberis/guest_abi/guest_call.h"
 
