@@ -586,10 +586,54 @@ class Interpreter {
         return static_cast<Register>(
             (static_cast<__uint128_t>(ns) * 19200000ULL) / 1000000000ULL);
       }
-      default:
+      default: {
+        // The ID registers Linux emulates for user space.
+        Register value;
+        if (ReadIdRegister(static_cast<uint16_t>(sysreg), &value)) {
+          return value;
+        }
         Undefined();
         return 0;
+      }
     }
+  }
+
+  // MRS of the CPU ID registers, as the arm64 Linux kernel emulates it for
+  // user space (Documentation/arch/arm64/cpu-feature-registers.rst, arch/arm64/kernel/
+  // cpufeature.c emulate_sys_reg): MPIDR_EL1 reads 1 << 31, REVIDR_EL1 0, other CRm=0
+  // encodings are undefined (MIDR_EL1 is above); the ID space (op0=3 op1=0 CRn=0 CRm=1..7)
+  // shows only the visible fields, for the features AT_HWCAP advertises (guest_loader_arch.cc):
+  // fp asimd aes pmull sha1 sha2 crc32 atomics cpuid; hidden fields read their safe value
+  // (PFR0 EL0/EL1 = AArch64 only), everything else zero.
+  static bool ReadIdRegister(uint16_t sysreg, Register* value) {
+    const unsigned op0 = sysreg >> 14, op1 = (sysreg >> 11) & 7, crn = (sysreg >> 7) & 15;
+    const unsigned crm = (sysreg >> 3) & 15, op2 = sysreg & 7;
+    if (op0 != 3 || op1 != 0 || crn != 0 || crm > 7) {
+      return false;
+    }
+    if (crm == 0) {
+      if (op2 == 5) {  // MPIDR_EL1
+        *value = 1ULL << 31;
+        return true;
+      }
+      if (op2 == 6) {  // REVIDR_EL1
+        *value = 0;
+        return true;
+      }
+      return false;
+    }
+    switch (crm << 3 | op2) {
+      case 4 << 3 | 0:  // ID_AA64PFR0_EL1: FP, AdvSIMD implemented (0); EL1, EL0 AArch64
+        *value = 0x11;
+        break;
+      case 6 << 3 | 0:  // ID_AA64ISAR0_EL1: Atomics 2, CRC32 1, SHA2 1, SHA1 1, AES 2 (PMULL)
+        *value = 0x211120;
+        break;
+      default:  // ID_AA64ISAR1_EL1, ID_AA64PFR1_EL1, ...: no visible feature advertised
+        *value = 0;
+        break;
+    }
+    return true;
   }
 
   void Msr(Decoder::SystemReg sysreg, Register value) {
