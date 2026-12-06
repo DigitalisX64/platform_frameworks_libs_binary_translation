@@ -126,7 +126,10 @@ uintptr_t GetHostRegIP(const ucontext_t* ucontext) {
 #endif
 }
 
-void SetHostRegIP(ucontext* ucontext, uintptr_t addr) {
+// region digitalis
+// void SetHostRegIP(ucontext* ucontext, uintptr_t addr) {
+void SetHostRegIP(ucontext_t* ucontext, uintptr_t addr) {
+// endregion
 #if defined(__i386__)
   ucontext->uc_mcontext.gregs[REG_EIP] = addr;
 #elif defined(__x86_64__)
