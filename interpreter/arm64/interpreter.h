@@ -3454,7 +3454,6 @@ class Interpreter {
   void FpFixedPointConversion(const Decoder::FpFixedPointArgs& args) {
     CHECK(!exception_raised_);
     using Op = Decoder::FpFixedPointOp;
-    double scale = static_cast<double>(1ULL << args.fbits);
 
     switch (args.op) {
       case Op::kScvtf: {
@@ -3467,8 +3466,9 @@ class Interpreter {
               static_cast<uint32_t>(state_->cpu.x[args.rn])));
         }
         state_->cpu.v[args.rd] = 0;
+        // Convert (one rounding), then scale by 2^-fbits (exact: fbits <= 64 can't underflow).
         if (args.ftype == 0b00) {
-          float result = static_cast<float>(static_cast<double>(int_val) / scale);
+          float result = std::ldexp(static_cast<float>(int_val), -args.fbits);
           memcpy(&state_->cpu.v[args.rd], &result, 4);
         } else if (args.ftype == 0b11) {
           // int / 2^fbits in the FP32 domain, then RNE narrow to fp16. The
@@ -3479,7 +3479,7 @@ class Interpreter {
           uint16_t h = FpSingleToHalfRN(static_cast<float>(int_val) * sf);
           memcpy(&state_->cpu.v[args.rd], &h, 2);
         } else {
-          double result = static_cast<double>(int_val) / scale;
+          double result = std::ldexp(static_cast<double>(int_val), -args.fbits);
           memcpy(&state_->cpu.v[args.rd], &result, 8);
         }
         break;
@@ -3494,7 +3494,7 @@ class Interpreter {
         }
         state_->cpu.v[args.rd] = 0;
         if (args.ftype == 0b00) {
-          float result = static_cast<float>(static_cast<double>(uint_val) / scale);
+          float result = std::ldexp(static_cast<float>(uint_val), -args.fbits);
           memcpy(&state_->cpu.v[args.rd], &result, 4);
         } else if (args.ftype == 0b11) {
           uint32_t sb = static_cast<uint32_t>(127u - args.fbits) << 23;  // 2^-fbits
@@ -3502,7 +3502,7 @@ class Interpreter {
           uint16_t h = FpSingleToHalfRN(static_cast<float>(uint_val) * sf);
           memcpy(&state_->cpu.v[args.rd], &h, 2);
         } else {
-          double result = static_cast<double>(uint_val) / scale;
+          double result = std::ldexp(static_cast<double>(uint_val), -args.fbits);
           memcpy(&state_->cpu.v[args.rd], &result, 8);
         }
         break;
@@ -3520,14 +3520,9 @@ class Interpreter {
         } else {
           memcpy(&fp_val, &state_->cpu.v[args.rn], 8);
         }
-        double scaled = fp_val * scale;
-        int64_t result = static_cast<int64_t>(trunc(scaled));
-        if (args.sf) {
-          state_->cpu.x[args.rd] = static_cast<uint64_t>(result);
-        } else {
-          state_->cpu.x[args.rd] = static_cast<uint64_t>(static_cast<uint32_t>(
-              static_cast<int32_t>(result)));
-        }
+        // fp_val * 2^fbits is exact in double for every source format.
+        state_->cpu.x[args.rd] =
+            FpToInt(std::ldexp(fp_val, args.fbits), args.sf ? 64 : 32, false, FpRound::kZero);
         break;
       }
       case Op::kFcvtzu: {
@@ -3543,13 +3538,8 @@ class Interpreter {
         } else {
           memcpy(&fp_val, &state_->cpu.v[args.rn], 8);
         }
-        double scaled = fp_val * scale;
-        uint64_t result = static_cast<uint64_t>(trunc(scaled));
-        if (args.sf) {
-          state_->cpu.x[args.rd] = result;
-        } else {
-          state_->cpu.x[args.rd] = static_cast<uint32_t>(result);
-        }
+        state_->cpu.x[args.rd] =
+            FpToInt(std::ldexp(fp_val, args.fbits), args.sf ? 64 : 32, true, FpRound::kZero);
         break;
       }
     }
@@ -3573,8 +3563,8 @@ class Interpreter {
         // FMSUB: Rd = Ra - (Rn * Rm) = -(Rn*Rm) + Ra = fma(-Rn, Rm, Ra)
         result = fmaf(-fn, fm, fa);
       } else if (o1 && !o0) {
-        // FNMADD: Rd = -(Ra + Rn * Rm) = fma(-Rn, Rm, -Ra) = -fma(Rn, Rm, Ra)
-        result = -fmaf(fn, fm, fa);
+        // FNMADD: Rd = -(Rn * Rm) - Ra. Not -fma(Rn, Rm, Ra): an exact zero sum must be +0.
+        result = fmaf(-fn, fm, -fa);
       } else {
         // FNMSUB: Rd = Rn * Rm - Ra = fma(Rn, Rm, -Ra)
         result = fmaf(fn, fm, -fa);
@@ -3593,7 +3583,7 @@ class Interpreter {
       } else if (!o1 && o0) {
         result = fma(-fn, fm, fa);
       } else if (o1 && !o0) {
-        result = -fma(fn, fm, fa);
+        result = fma(-fn, fm, -fa);
       } else {
         result = fma(fn, fm, -fa);
       }
@@ -3618,7 +3608,7 @@ class Interpreter {
       } else if (!o1 && o0) {
         result = fma(-fn, fm, fa);
       } else if (o1 && !o0) {
-        result = -fma(fn, fm, fa);
+        result = fma(-fn, fm, -fa);
       } else {
         result = fma(fn, fm, -fa);
       }
