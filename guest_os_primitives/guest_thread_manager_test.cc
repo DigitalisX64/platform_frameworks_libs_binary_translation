@@ -16,6 +16,9 @@
 
 #include "gtest/gtest.h"
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <pthread.h>
 #include <sys/types.h>  // pid_t
 
@@ -106,6 +109,32 @@ TEST(GuestThreadManager, GlibcHostPthreadRecordSurvivesReattach) {
   EXPECT_EQ(first[0], first[1]);
   EXPECT_EQ(second[0], second[1]);
 }
+
+#if defined(__GLIBC__)
+// glibc's pthread_getattr_np allocates. An attach must not leave that allocation behind: host
+// threads attach on every run of a guest TLS-key destructor.
+TEST(GuestThreadManager, AttachCurrentThreadDoesNotLeak) {
+  bool attached;
+  AttachCurrentThread(false, &attached);
+  if (!attached) {
+    GTEST_SKIP() << "The main thread is already attached";
+  }
+  DetachCurrentThread();
+  // mallinfo() covers the main arena only, which is why this runs on the main thread.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  int in_use_before = mallinfo().uordblks;
+  for (int i = 0; i < 1000; i++) {
+    AttachCurrentThread(false, &attached);
+    ASSERT_TRUE(attached);
+    DetachCurrentThread();
+  }
+  int in_use_after = mallinfo().uordblks;
+#pragma clang diagnostic pop
+  // Without pthread_attr_destroy: about 200 KiB (glibc 2.44).
+  EXPECT_LT(in_use_after - in_use_before, 16 * 1024);
+}
+#endif
 
 }  // namespace
 
