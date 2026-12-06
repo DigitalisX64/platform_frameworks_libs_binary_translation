@@ -1017,5 +1017,26 @@ TEST_F(Arm64InterpreterOnlyTest, TaggedPointerValueSurvivesInRegister) {
   EXPECT_EQ(state_.cpu.x[1], tagged);
 }
 
+// MRS of the ID registers, as Linux emulates it for user space.
+TEST_F(Arm64InterpreterOnlyTest, MrsIdRegisters) {
+  const struct {
+    uint32_t insn;
+    uint64_t value;
+  } kCases[] = {
+      {0xd5380600, 0x211120},     // mrs x0, ID_AA64ISAR0_EL1
+      {0xd5380620, 0},            // mrs x0, ID_AA64ISAR1_EL1
+      {0xd5380400, 0x11},         // mrs x0, ID_AA64PFR0_EL1
+      {0xd5380420, 0},            // mrs x0, ID_AA64PFR1_EL1
+      {0xd5380700, 0},            // mrs x0, ID_AA64MMFR0_EL1
+      {0xd53800a0, 1ULL << 31},   // mrs x0, MPIDR_EL1
+      {0xd53800c0, 0},            // mrs x0, REVIDR_EL1
+  };
+  for (const auto& c : kCases) {
+    state_.cpu.x[0] = 0xdeadbeef;
+    Interpret(c.insn);
+    EXPECT_EQ(state_.cpu.x[0], c.value) << std::hex << c.insn;
+  }
+}
+
 }  // namespace
 }  // namespace berberis
