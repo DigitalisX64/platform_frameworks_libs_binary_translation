@@ -42,7 +42,10 @@
 
 namespace berberis {
 
-#if defined(__LP64__) && !defined(__x86_64__)
+// region digitalis
+// #if defined(__LP64__) && !defined(__x86_64__)
+#if defined(__LP64__)
+// endregion
 namespace {
 
 // arc4random was introduced in GLIBC 2.36
@@ -57,6 +60,10 @@ uint32_t arc4random_uniform(uint32_t upper_bound) {
 #endif
 
 void* TryMmap32Bit(MmapImplArgs args) {
+  // region digitalis
+  // Also used on x86_64 when MAP_32BIT fails because the kernel's MAP_32BIT
+  // window (1 GiB to 2 GiB) is full.
+  // endregion
   // Outside of x86_64 mapping in the lower 32bit address space
   // is achieved by trying to map at the random 32bit address with
   // hint and then verifying that the resulted map indeed falls in
@@ -122,9 +129,10 @@ void* TryMmap32Bit(MmapImplArgs args) {
 
 }  // namespace
 
-#endif  // defined(__LP64__) && !defined(__x86_64__)
-
 // region digitalis
+// #endif  // defined(__LP64__) && !defined(__x86_64__)
+#endif  // defined(__LP64__)
+
 #if defined(__x86_64__)
 namespace {
 
@@ -361,7 +369,18 @@ void* MmapImpl(MmapImplArgs args) {
     // This doesn't make sense for MAP_FIXED
     CHECK_EQ(args.flags & MAP_FIXED, 0);
 #if defined(__x86_64__)
+    // region digitalis
+    int flags = args.flags;
+    // endregion
     args.flags |= MAP_32BIT;
+    // region digitalis
+    void* ptr = mmap(args.addr, args.size, args.prot, args.flags, args.fd, args.offset);
+    if (ptr != MAP_FAILED || errno != ENOMEM) {
+      return ptr;
+    }
+    args.flags = flags;
+    return TryMmap32Bit(args);
+    // endregion
 #elif defined(__LP64__)
     return TryMmap32Bit(args);
 #endif
