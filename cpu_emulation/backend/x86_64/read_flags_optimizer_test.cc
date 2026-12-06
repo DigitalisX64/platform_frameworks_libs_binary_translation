@@ -239,6 +239,101 @@ TEST(MachineIRReadFlagsOptimizer, CheckPostLoopNodeLiveIn) {
   ASSERT_FALSE(CheckPostLoopNode(bb1, regs));
 }
 
+// region digitalis
+// CheckPostLoopNode should fail when a copy of flags is updated in place: the optimization
+// would regenerate the flags before each use and lose the update.
+TEST(MachineIRReadFlagsOptimizer, CheckPostLoopNodeChecksRedefinedCopies) {
+  Arena arena;
+  MachineIR machine_ir(&arena);
+  MachineIRBuilder builder(&machine_ir);
+
+  MachineReg flags = machine_ir.AllocVReg();
+  MachineReg flags_copy = machine_ir.AllocVReg();
+  MachineRegVector regs({flags}, machine_ir.arena());
+
+  auto* loop_exit = machine_ir.NewBasicBlock();
+  auto* postloop = machine_ir.NewBasicBlock();
+  machine_ir.AddEdge(loop_exit, postloop);
+
+  builder.StartBasicBlock(loop_exit);
+  builder.Gen<Branch>(postloop);
+  loop_exit->live_out().push_back(flags);
+
+  postloop->live_in().push_back(flags);
+  builder.StartBasicBlock(postloop);
+  builder.Gen<Copy>(flags_copy, flags, kMeta<&kGeneralReg64>);
+  builder.Gen<XorlRegImm, kNoSSA>(flags_copy, 0x100, kMachineRegFLAGS);
+  builder.Gen<WriteFlags, kNoSSA>(flags_copy, kMachineRegFLAGS);
+  builder.Gen<Jump>(kNullGuestAddr);
+
+  ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
+
+  ASSERT_FALSE(CheckPostLoopNode(postloop, regs));
+}
+
+// Plain uses of a copy are fine.
+TEST(MachineIRReadFlagsOptimizer, CheckPostLoopNodeAllowsUsedCopies) {
+  Arena arena;
+  MachineIR machine_ir(&arena);
+  MachineIRBuilder builder(&machine_ir);
+
+  MachineReg flags = machine_ir.AllocVReg();
+  MachineReg flags_copy = machine_ir.AllocVReg();
+  MachineRegVector regs({flags}, machine_ir.arena());
+
+  auto* loop_exit = machine_ir.NewBasicBlock();
+  auto* postloop = machine_ir.NewBasicBlock();
+  machine_ir.AddEdge(loop_exit, postloop);
+
+  builder.StartBasicBlock(loop_exit);
+  builder.Gen<Branch>(postloop);
+  loop_exit->live_out().push_back(flags);
+
+  postloop->live_in().push_back(flags);
+  builder.StartBasicBlock(postloop);
+  builder.Gen<Copy>(flags_copy, flags, kMeta<&kGeneralReg64>);
+  // WRITE_FLAGS would not do here: it clobbers its source, which counts as a redefinition.
+  builder.Gen<MovqRegReg>(machine_ir.AllocVReg(), flags_copy);
+  builder.Gen<Jump>(kNullGuestAddr);
+
+  ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
+
+  ASSERT_TRUE(CheckPostLoopNode(postloop, regs));
+}
+
+// CheckPostLoopNode should fail when a copy of a copy of flags is updated in place.
+TEST(MachineIRReadFlagsOptimizer, CheckPostLoopNodeChecksRedefinedCopiesOfCopies) {
+  Arena arena;
+  MachineIR machine_ir(&arena);
+  MachineIRBuilder builder(&machine_ir);
+
+  MachineReg flags = machine_ir.AllocVReg();
+  MachineReg copy1 = machine_ir.AllocVReg();
+  MachineReg copy2 = machine_ir.AllocVReg();
+  MachineRegVector regs({flags}, machine_ir.arena());
+
+  auto* loop_exit = machine_ir.NewBasicBlock();
+  auto* postloop = machine_ir.NewBasicBlock();
+  machine_ir.AddEdge(loop_exit, postloop);
+
+  builder.StartBasicBlock(loop_exit);
+  builder.Gen<Branch>(postloop);
+  loop_exit->live_out().push_back(flags);
+
+  postloop->live_in().push_back(flags);
+  builder.StartBasicBlock(postloop);
+  builder.Gen<Copy>(copy1, flags, kMeta<&kGeneralReg64>);
+  builder.Gen<Copy>(copy2, copy1, kMeta<&kGeneralReg64>);
+  builder.Gen<XorlRegImm, kNoSSA>(copy2, 0x100, kMachineRegFLAGS);
+  builder.Gen<WriteFlags, kNoSSA>(copy2, kMachineRegFLAGS);
+  builder.Gen<Jump>(kNullGuestAddr);
+
+  ASSERT_EQ(CheckMachineIR(machine_ir), kMachineIRCheckSuccess);
+
+  ASSERT_FALSE(CheckPostLoopNode(postloop, regs));
+}
+// endregion
+
 // CheckPostLoopNode should check for copies in live_out.
 TEST(MachineIRReadFlagsOptimizer, CheckPostLoopNodeLiveOut) {
   Arena arena;
