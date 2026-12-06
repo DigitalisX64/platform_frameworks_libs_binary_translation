@@ -37,6 +37,25 @@ TEST(SetJmp, Jmp) {
   ASSERT_EQ(value, 1);
 }
 
+// region digitalis
+void FuncWithLongJumpZero(jmp_buf buf) {
+  longjmp(buf, 0);
+}
+
+// longjmp(buf, 0) makes setjmp return 1 (C standard 7.13.2.1).
+TEST(SetJmp, LongjmpZeroReturnsOne) {
+  jmp_buf buf;
+  volatile int calls = 0;
+  int value = setjmp(buf);
+  if (value == 0) {
+    ASSERT_EQ(calls++, 0);  // setjmp returning 0 twice would loop
+    FuncWithLongJumpZero(buf);
+    FAIL();
+  }
+  ASSERT_EQ(value, 1);
+}
+// endregion
+
 jmp_buf g_jmp_buf;
 bool g_wrapper_called;
 

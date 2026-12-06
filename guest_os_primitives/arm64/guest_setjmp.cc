@@ -162,7 +162,8 @@ void RestoreRegsFromJumpBuf(ThreadState* state, void* guest_jmp_buf, int retval)
   // Function return: set x0 = retval, pc = lr
   CPUState& cpu = state->cpu;
   SetInsnAddr(cpu, GetLinkRegister(cpu));
-  SetReturnValueRegister(cpu, retval);
+  // longjmp(buf, 0) makes setjmp return 1 (C standard; bionic's setjmp.S does the same).
+  SetReturnValueRegister(cpu, retval == 0 ? 1 : retval);
 }
 
 jmp_buf** GetHostJmpBufPtr(void* guest_jmp_buf) {
