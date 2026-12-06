@@ -37,8 +37,11 @@
 #include <cstdint>
 // region digitalis
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #if defined(__BIONIC__)
 extern "C" void malloc_disable();
@@ -311,6 +314,47 @@ TEST(MmapTest, MmapImpl_kMmapBerberis32Bit_FailsFor0) {
                            .berberis_flags = kMmapBerberis32Bit});
   ASSERT_EQ(result, MAP_FAILED);
 }
+
+// region digitalis
+#if defined(__x86_64__)
+// The kernel serves MAP_32BIT from [1 GiB, 2 GiB) only. Another component of the host process
+// can fill that window (a Java VM maps its class space across it); a kMmapBerberis32Bit mapping
+// must then still find one of the free pages below it.
+TEST(MmapTest, MmapImpl_kMmapBerberis32Bit_WorksWhenMap32BitWindowIsFull) {
+  constexpr size_t k4Kb = 0x1 << 12;
+  constexpr size_t k1Gb = 0x1 << 30;
+  std::vector<std::pair<void*, size_t>> window;
+  for (size_t size = k1Gb; size >= k4Kb;) {
+    void* filler = mmap(nullptr,
+                        size,
+                        PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_32BIT,
+                        -1,
+                        0);
+    if (filler == MAP_FAILED) {
+      size /= 2;
+    } else {
+      window.emplace_back(filler, size);
+    }
+  }
+
+  void* result = MmapImpl({.size = k4Kb,
+                           .prot = PROT_READ | PROT_WRITE,
+                           .flags = MAP_PRIVATE | MAP_ANONYMOUS,
+                           .berberis_flags = kMmapBerberis32Bit});
+  int mmap_errno = errno;
+  for (auto [filler, size] : window) {
+    munmap(filler, size);
+  }
+
+  ASSERT_NE(result, MAP_FAILED) << strerror(mmap_errno);
+  EXPECT_LT(bit_cast<uintptr_t>(result), uintptr_t{1} << 32);
+  *bit_cast<uint64_t*>(result) = 42;
+  ASSERT_EQ(*bit_cast<uint64_t*>(result), 42UL);
+  munmap(result, k4Kb);
+}
+#endif
+// endregion
 #endif
 
 }  // namespace
