@@ -287,7 +287,7 @@ fneg 128 128 128
 fnmadd 128 128 128
 fnmsub 128 128 128
 fnmul 128 128 128
-frecpe 124 106 106
+frecpe 124 0 0
 frecps 128 128 126
 frint32z 2 0 0
 frint64z 1 0 0
@@ -298,7 +298,7 @@ frintn 52 44 42
 frintp 128 128 114
 frintx 128 128 128
 frintz 128 128 118
-frsqrte 44 35 35
+frsqrte 44 0 0
 frsqrts 50 50 38
 fscale 1 0 0
 fsqrt 128 128 128

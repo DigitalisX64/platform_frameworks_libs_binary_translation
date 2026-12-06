@@ -6137,38 +6137,13 @@ class Interpreter {
         memcpy(&result, &f_bits, sizeof(f_bits));
         break;
       }
-      // scalar FRECPE / FRSQRTE.
-      // ARM spec only requires ~8 bits of mantissa precision; computing the
-      // exact 1/x or 1/sqrt(x) is well within bound. Mirrors the vector
-      // kFrecpeV/kFrsqrteV implementation. args.size bit 1 is pinned to 1
-      // by the decoder; sz=args.size&1 selects single (0) vs double (1).
+      // scalar FRECPE / FRSQRTE: sz=args.size&1 selects single (0) vs double (1).
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFrecpe:
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kFrsqrte: {
-        bool is_rsqrt =
-            (args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kFrsqrte);
-        if ((args.size & 1) == 0) {
-          float f;
-          memcpy(&f, &src, sizeof(f));
-          float r;
-          if (is_rsqrt) {
-            r = (f <= 0.0f || f != f) ? __builtin_nanf("")
-                                      : 1.0f / __builtin_sqrtf(f);
-          } else {
-            r = (f == 0.0f) ? __builtin_inff() * (1.0f / f) : 1.0f / f;
-          }
-          memcpy(&result, &r, sizeof(r));
-        } else {
-          double d;
-          memcpy(&d, &src, sizeof(d));
-          double r;
-          if (is_rsqrt) {
-            r = (d <= 0.0 || d != d) ? __builtin_nan("")
-                                     : 1.0 / __builtin_sqrt(d);
-          } else {
-            r = (d == 0.0) ? __builtin_inf() * (1.0 / d) : 1.0 / d;
-          }
-          memcpy(&result, &r, sizeof(r));
-        }
+        unsigned n = (args.size & 1) ? 64 : 32;
+        uint64_t mask = n == 64 ? ~uint64_t{0} : 0xffffffffu;
+        result = FpEstimate(static_cast<uint64_t>(src) & mask, n,
+                            args.opcode == Decoder::AdvSimdScalarTwoRegMiscOpcode::kFrsqrte);
         break;
       }
     }
@@ -7755,30 +7730,12 @@ class Interpreter {
           break;
         }
         uint8_t fp_esize = (args.size & 1) ? 8 : 4;
-        // Same bit23=1 rationale as the FCVTZS case above.
         uint8_t fp_count = vec_len / fp_esize;
         for (uint8_t i = 0; i < fp_count; i++) {
-          if (fp_esize == 4) {
-            float f;
-            memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
-            float r;
-            if (is_rsqrt) {
-              r = (f <= 0.0f || f != f) ? __builtin_nanf("") : 1.0f / __builtin_sqrtf(f);
-            } else {
-              r = (f == 0.0f) ? __builtin_inff() * (1.0f / f) : 1.0f / f;
-            }
-            memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &r, 4);
-          } else {
-            double d;
-            memcpy(&d, reinterpret_cast<const uint8_t*>(&src) + i * 8, 8);
-            double r;
-            if (is_rsqrt) {
-              r = (d <= 0.0 || d != d) ? __builtin_nan("") : 1.0 / __builtin_sqrt(d);
-            } else {
-              r = (d == 0.0) ? __builtin_inf() * (1.0 / d) : 1.0 / d;
-            }
-            memcpy(reinterpret_cast<uint8_t*>(&result) + i * 8, &r, 8);
-          }
+          uint64_t x = 0;
+          memcpy(&x, reinterpret_cast<const uint8_t*>(&src) + i * fp_esize, fp_esize);
+          uint64_t r = FpEstimate(x, fp_esize * 8, is_rsqrt);
+          memcpy(reinterpret_cast<uint8_t*>(&result) + i * fp_esize, &r, fp_esize);
         }
         break;
       }
@@ -9702,6 +9659,73 @@ class Interpreter {
   // Arm ARM FPProcessNaN: a NaN operand becomes quiet.
   static uint64_t FpProcessNaN32(uint32_t x) { return x | 0x00400000u; }
   static uint64_t FpProcessNaN64(uint64_t x) { return x | (uint64_t{1} << 51); }
+
+  // Arm ARM FPRecipEstimate / FPRSqrtEstimate for N = 32 or 64 bits (8-bit estimates;
+  // round-to-nearest overflow; no FPCR.FZ flushing). Raises IOC/DZC/OFC like the pseudocode;
+  // a NaN operand goes through FPProcessNaN (IOC for a signalling NaN, FPCR.DN).
+  uint64_t FpEstimate(uint64_t op, unsigned n, bool rsqrt) {
+    constexpr uint64_t kFrac52 = (uint64_t{1} << 52) - 1;
+    const unsigned fb = n == 32 ? 23 : 52;
+    const int64_t emax = n == 32 ? 0xff : 0x7ff;
+    const uint64_t sign = op & (uint64_t{1} << (n - 1));
+    const uint64_t inf = uint64_t(emax) << fb;
+    uint64_t frac = (op & ((uint64_t{1} << fb) - 1)) << (52 - fb);
+    int64_t exp = static_cast<int64_t>(op >> fb) & emax;
+    uint32_t& fpsr = state_->cpu.emulated_fpsr;
+    if (exp == emax && frac) {
+      if (n == 32) {
+        float x = std::bit_cast<float>(static_cast<uint32_t>(op));
+        return std::bit_cast<uint32_t>(FpProcessNaNs<float>({x}));
+      }
+      return std::bit_cast<uint64_t>(FpProcessNaNs<double>({std::bit_cast<double>(op)}));
+    }
+    if (exp == 0 && frac == 0) {
+      fpsr |= 1u << 1;  // DZC
+      return sign | inf;
+    }
+    if (rsqrt && sign) {
+      fpsr |= 1u;  // IOC
+      return n == 32 ? uint64_t{0x7fc00000} : uint64_t{0x7ff8} << 48;
+    }
+    if (exp == emax) return sign;  // 1/±Inf = ±0, 1/sqrt(+Inf) = +0
+    if (rsqrt) {
+      if (exp == 0) {
+        while (!(frac >> 51)) {
+          frac = (frac << 1) & kFrac52;
+          exp--;
+        }
+        frac = (frac << 1) & kFrac52;
+      }
+      uint64_t a = (exp & 1) == 0 ? (0x100 | frac >> 44) : (0x80 | frac >> 45);  // RecipSqrtEstimate
+      a = a < 256 ? a * 2 + 1 : (((a >> 1) << 1) + 1) * 2;
+      uint64_t b = 512;
+      while (a * (b + 1) * (b + 1) < (uint64_t{1} << 28)) b++;
+      uint64_t rexp = static_cast<uint64_t>(((n == 32 ? 380 : 3068) - exp) / 2);
+      return (rexp << fb) | ((((b + 1) / 2) & 0xff) << (fb - 8));
+    }
+    if (exp == 0 && !(frac >> 50)) {
+      fpsr |= (1u << 2) | (1u << 4);  // OFC, IXC: |x| < 2^-(bias+1) overflows
+      return sign | inf;
+    }
+    if (exp == 0) {
+      if (!(frac >> 51)) {
+        exp = -1;
+        frac = (frac << 2) & kFrac52;
+      } else {
+        frac = (frac << 1) & kFrac52;
+      }
+    }
+    uint64_t a = (0x100 | frac >> 44) * 2 + 1;  // RecipEstimate
+    uint64_t f = ((((uint64_t{1} << 19) / a + 1) / 2) & 0xff) << 44;
+    int64_t rexp = (n == 32 ? 253 : 2045) - exp;
+    if (rexp == 0) {
+      f = (uint64_t{1} << 51) | (f >> 1);
+    } else if (rexp == -1) {
+      f = (uint64_t{1} << 50) | (f >> 2);
+      rexp = 0;
+    }
+    return sign | (static_cast<uint64_t>(rexp) << fb) | (f >> (52 - fb));
+  }
 
   template <typename F>
   using FpBitsOf = std::conditional_t<sizeof(F) == 4, uint32_t, uint64_t>;
