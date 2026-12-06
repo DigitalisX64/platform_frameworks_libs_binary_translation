@@ -9152,281 +9152,6 @@ TEST_F(Arm64LiteTranslateRegionTest, SqxtunBdHn_ZeroIdentity) {
   EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
 }
 
-// FRECPE scalar: single-lane FP reciprocal estimate.  AdvSimd scalar
-// two-reg-misc encoding with U=0, opcode=11101, bits[11:10]=10.
-// Decoder pins size ∈ {10, 11}; bit0 selects S (FP32, size=10) vs
-// D (FP64, size=11).  Encoding bits: 01 0 11110 sz 10000 11101 10 Rn Rd.
-//   FRECPE Sd, Sn  (size=10): 0x5EA1_D800 for V0,V0.
-//   FRECPE Dd, Dn  (size=11): 0x5EE1_D800 for V0,V0.
-constexpr uint32_t kFrecpeSdSnV0 = 0x5EA1D800;
-constexpr uint32_t kFrecpeDdDnV0 = 0x5EE1D800;
-
-// FRECPE Sd, Sn: 2.0f -> 0.5f (exact).
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeSdSn_TwoToHalf) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x40000000u;  // 2.0f
-  static const uint32_t code[] = {kFrecpeSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]),
-            0x3F000000u);  // 0.5f
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRECPE Sd, Sn: 1.0f -> 1.0f (exact identity at unity).
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeSdSn_OneToOne) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x3F800000u;  // 1.0f
-  static const uint32_t code[] = {kFrecpeSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0x3F800000u);
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRECPE Sd, Sn: +0.0f -> +inf (FRECPE FPSR.DZC case).
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeSdSn_PosZeroToPosInf) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x00000000u;  // +0.0f
-  static const uint32_t code[] = {kFrecpeSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]),
-            0x7F800000u);  // +inf
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRECPE Sd, Sn: -0.0f -> -inf (sign of zero preserved).
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeSdSn_NegZeroToNegInf) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x80000000u;  // -0.0f
-  static const uint32_t code[] = {kFrecpeSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]),
-            0xFF800000u);  // -inf
-}
-
-// FRECPE Sd, Sn: +inf -> +0.0f.
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeSdSn_PosInfToPosZero) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x7F800000u;  // +inf
-  static const uint32_t code[] = {kFrecpeSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0x00000000u);
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRECPE Sd, Sn: -inf -> -0.0f.
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeSdSn_NegInfToNegZero) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0xFF800000u;  // -inf
-  static const uint32_t code[] = {kFrecpeSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0x80000000u);
-}
-
-// FRECPE Sd, Sn: qNaN -> qNaN (propagates).
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeSdSn_QNanPropagates) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x7FC00000u;  // qNaN
-  static const uint32_t code[] = {kFrecpeSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  uint32_t r = *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]);
-  // Any NaN payload is acceptable; the result must be NaN
-  // (exponent=0xFF, mantissa != 0).
-  EXPECT_EQ(r & 0x7F800000u, 0x7F800000u);
-  EXPECT_NE(r & 0x007FFFFFu, 0u);
-}
-
-// FRECPE Dd, Dn: 2.0d -> 0.5d (exact).
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeDdDn_TwoToHalf) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint64_t*>(&state_.cpu.v[0]) = 0x4000000000000000ULL;
-  static const uint32_t code[] = {kFrecpeDdDnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint64_t*>(&state_.cpu.v[0]),
-            0x3FE0000000000000ULL);  // 0.5d
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRECPE Dd, Dn: +0.0d -> +inf.
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeDdDn_PosZeroToPosInf) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint64_t*>(&state_.cpu.v[0]) = 0x0000000000000000ULL;
-  static const uint32_t code[] = {kFrecpeDdDnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint64_t*>(&state_.cpu.v[0]),
-            0x7FF0000000000000ULL);  // +inf
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRECPE Dd, Dn: -0.0d -> -inf.
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeDdDn_NegZeroToNegInf) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint64_t*>(&state_.cpu.v[0]) = 0x8000000000000000ULL;
-  static const uint32_t code[] = {kFrecpeDdDnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint64_t*>(&state_.cpu.v[0]),
-            0xFFF0000000000000ULL);  // -inf
-}
-
-// FRECPE Dd, Dn: +inf -> +0.0d.
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeDdDn_PosInfToPosZero) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint64_t*>(&state_.cpu.v[0]) = 0x7FF0000000000000ULL;
-  static const uint32_t code[] = {kFrecpeDdDnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint64_t*>(&state_.cpu.v[0]), 0ULL);
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRECPE Dd, Dn: 4.0d -> 0.25d (exact at a power of two).
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeDdDn_FourToQuarter) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint64_t*>(&state_.cpu.v[0]) = 0x4010000000000000ULL;
-  static const uint32_t code[] = {kFrecpeDdDnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint64_t*>(&state_.cpu.v[0]),
-            0x3FD0000000000000ULL);  // 0.25d
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRSQRTE scalar: single-lane FP reciprocal-square-root estimate.  AdvSimd
-// scalar two-reg-misc encoding with U=1, opcode=11101, bits[11:10]=10.
-// Decoder pins size ∈ {10, 11}; bit0 selects S (FP32, size=10) vs
-// D (FP64, size=11).  Encoding bits: 01 1 11110 sz 10000 11101 10 Rn Rd.
-//   FRSQRTE Sd, Sn (size=10): 0x7EA1_D800 for V0,V0.
-//   FRSQRTE Dd, Dn (size=11): 0x7EE1_D800 for V0,V0.
-// Per the interpreter (interpreter.h kFrsqrte), inputs satisfying
-// (src <= 0) OR isNaN(src) yield the default qNaN; all other positive-
-// finite inputs yield 1.0/sqrt(src).
-constexpr uint32_t kFrsqrteSdSnV0 = 0x7EA1D800;
-constexpr uint32_t kFrsqrteDdDnV0 = 0x7EE1D800;
-
-// FRSQRTE Sd, Sn: 4.0f -> 0.5f (sqrt(4)=2, 1/2=0.5; exact).
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_FourToHalf) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x40800000u;  // 4.0f
-  static const uint32_t code[] = {kFrsqrteSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]),
-            0x3F000000u);  // 0.5f
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRSQRTE Sd, Sn: 1.0f -> 1.0f (sqrt(1)=1, 1/1=1; identity).
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_OneToOne) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x3F800000u;  // 1.0f
-  static const uint32_t code[] = {kFrsqrteSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0x3F800000u);
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRSQRTE Sd, Sn: +0.0f -> default qNaN (interpreter rule: src <= 0).
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_PosZeroToQNan) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x00000000u;  // +0.0f
-  static const uint32_t code[] = {kFrsqrteSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]),
-            0x7FC00000u);  // default qNaN
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRSQRTE Sd, Sn: -0.0f -> default qNaN.
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_NegZeroToQNan) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x80000000u;  // -0.0f
-  static const uint32_t code[] = {kFrsqrteSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0x7FC00000u);
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRSQRTE Sd, Sn: -2.0f -> default qNaN (negative inputs -> NaN).
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_NegativeToQNan) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0xC0000000u;  // -2.0f
-  static const uint32_t code[] = {kFrsqrteSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0x7FC00000u);
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRSQRTE Sd, Sn: +inf -> +0.0f (sqrt(+inf)=+inf, 1/+inf=+0).
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_PosInfToPosZero) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x7F800000u;  // +inf
-  static const uint32_t code[] = {kFrsqrteSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]), 0x00000000u);
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRSQRTE Sd, Sn: qNaN -> default qNaN (NaN inputs map to default-NaN).
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteSdSn_QNanToDefaultQNan) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = 0x7FC12345u;  // qNaN, non-default payload
-  static const uint32_t code[] = {kFrsqrteSdSnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint32_t*>(&state_.cpu.v[0]),
-            0x7FC00000u);  // default qNaN payload
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRSQRTE Dd, Dn: 4.0d -> 0.5d (exact).
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteDdDn_FourToHalf) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint64_t*>(&state_.cpu.v[0]) = 0x4010000000000000ULL;  // 4.0d
-  static const uint32_t code[] = {kFrsqrteDdDnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint64_t*>(&state_.cpu.v[0]),
-            0x3FE0000000000000ULL);  // 0.5d
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRSQRTE Dd, Dn: 16.0d -> 0.25d (sqrt(16)=4, 1/4=0.25; exact).
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteDdDn_SixteenToQuarter) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint64_t*>(&state_.cpu.v[0]) = 0x4030000000000000ULL;  // 16.0d
-  static const uint32_t code[] = {kFrsqrteDdDnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint64_t*>(&state_.cpu.v[0]),
-            0x3FD0000000000000ULL);  // 0.25d
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRSQRTE Dd, Dn: +0.0d -> default qNaN.
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteDdDn_PosZeroToQNan) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint64_t*>(&state_.cpu.v[0]) = 0x0000000000000000ULL;
-  static const uint32_t code[] = {kFrsqrteDdDnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint64_t*>(&state_.cpu.v[0]),
-            0x7FF8000000000000ULL);  // default qNaN
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRSQRTE Dd, Dn: -1.0d -> default qNaN.
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteDdDn_NegativeToQNan) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint64_t*>(&state_.cpu.v[0]) = 0xBFF0000000000000ULL;  // -1.0d
-  static const uint32_t code[] = {kFrsqrteDdDnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint64_t*>(&state_.cpu.v[0]),
-            0x7FF8000000000000ULL);
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
-// FRSQRTE Dd, Dn: +inf -> +0.0d.
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteDdDn_PosInfToPosZero) {
-  state_.cpu.v[0] = ~__uint128_t{0};
-  *reinterpret_cast<uint64_t*>(&state_.cpu.v[0]) = 0x7FF0000000000000ULL;
-  static const uint32_t code[] = {kFrsqrteDdDnV0};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  EXPECT_EQ(*reinterpret_cast<uint64_t*>(&state_.cpu.v[0]), 0ULL);
-  EXPECT_EQ(reinterpret_cast<uint64_t*>(&state_.cpu.v[0])[1], 0ULL);
-}
-
 // FRINTA Sd, Sn / Dd, Dn (round to nearest, ties AWAY from zero).
 // FP data-processing 1-source, opcode=001100:
 //   FRINTA Sd, Sn: 0001_1110_0010_0110_0100_00nn_nnnd_dddd  (ftype=00)
@@ -13795,155 +13520,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FcmltZeroVec2DStrict) {
   std::memcpy(r, &state_.cpu.v[0], sizeof(r));
   EXPECT_EQ(r[0], 0xFFFFFFFFFFFFFFFFULL);     // -5 < 0 -> true
   EXPECT_EQ(r[1], 0u);                          // 0 < 0 -> false
-}
-
-// FRECPE / FRSQRTE vector JIT (FP32 .2S/.4S, FP64 .2D).
-// Encoding (ARM ARM C7.2.118 / C7.2.131):
-//   FRECPE  V.4S, V.4S  = 0x4EA1D800 | (rn<<5) | rd  (U=0, opc=11101, bit23=1)
-//   FRECPE  V.2S, V.2S  = 0x0EA1D800 | (rn<<5) | rd  (Q=0)
-//   FRECPE  V.2D, V.2D  = 0x4EE1D800 | (rn<<5) | rd  (sz=1)
-//   FRSQRTE V.4S, V.4S  = 0x6EA1D800 | (rn<<5) | rd  (U=1)
-//   FRSQRTE V.2S, V.2S  = 0x2EA1D800 | (rn<<5) | rd
-//   FRSQRTE V.2D, V.2D  = 0x6EE1D800 | (rn<<5) | rd
-constexpr uint32_t FrecpeVec4S(uint8_t rd, uint8_t rn) {
-  return 0x4EA1D800u | (static_cast<uint32_t>(rn) << 5) | rd;
-}
-constexpr uint32_t FrecpeVec2S(uint8_t rd, uint8_t rn) {
-  return 0x0EA1D800u | (static_cast<uint32_t>(rn) << 5) | rd;
-}
-constexpr uint32_t FrecpeVec2D(uint8_t rd, uint8_t rn) {
-  return 0x4EE1D800u | (static_cast<uint32_t>(rn) << 5) | rd;
-}
-constexpr uint32_t FrsqrteVec4S(uint8_t rd, uint8_t rn) {
-  return 0x6EA1D800u | (static_cast<uint32_t>(rn) << 5) | rd;
-}
-constexpr uint32_t FrsqrteVec2S(uint8_t rd, uint8_t rn) {
-  return 0x2EA1D800u | (static_cast<uint32_t>(rn) << 5) | rd;
-}
-constexpr uint32_t FrsqrteVec2D(uint8_t rd, uint8_t rn) {
-  return 0x6EE1D800u | (static_cast<uint32_t>(rn) << 5) | rd;
-}
-
-// FRECPE .4S: per-lane 1.0/x including ±0/±inf endpoints.
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeVec4SAllLanes) {
-  const float inf = std::numeric_limits<float>::infinity();
-  StoreVec4S(state_.cpu, 1, 2.0f, 0.0f, -0.0f, inf);
-  static const uint32_t code[] = {FrecpeVec4S(0, 1)};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  float r[4];
-  LoadVec4S(state_.cpu, 0, r);
-  EXPECT_FLOAT_EQ(r[0], 0.5f);                  // 1/2 = 0.5
-  EXPECT_EQ(r[1], inf);                          // 1/+0 = +inf
-  EXPECT_EQ(r[2], -inf);                         // 1/-0 = -inf
-  EXPECT_FLOAT_EQ(r[3], 0.0f);                  // 1/+inf = +0
-}
-
-// FRECPE .2S: Q=0 upper-zero invariant.
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeVec2SUpperZero) {
-  // Pre-trash Vd upper 64 bits with a NaN payload.
-  StoreVec4S(state_.cpu, 0, std::nanf(""), std::nanf(""),
-             std::nanf(""), std::nanf(""));
-  StoreVec4S(state_.cpu, 1, 4.0f, 8.0f, 1.0f, 1.0f);
-  static const uint32_t code[] = {FrecpeVec2S(0, 1)};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  float r[4];
-  LoadVec4S(state_.cpu, 0, r);
-  EXPECT_FLOAT_EQ(r[0], 0.25f);                 // 1/4
-  EXPECT_FLOAT_EQ(r[1], 0.125f);                // 1/8
-  // Upper 64 bits must be zero (Q=0 invariant).
-  EXPECT_EQ(r[2], 0.0f);
-  EXPECT_EQ(r[3], 0.0f);
-}
-
-// FRECPE .2D: FP64 reciprocal.
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeVec2DAllLanes) {
-  const double inf = std::numeric_limits<double>::infinity();
-  StoreVec2D(state_.cpu, 1, 4.0, -0.5);
-  static const uint32_t code[] = {FrecpeVec2D(0, 1)};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  double r[2];
-  LoadVec2D(state_.cpu, 0, r);
-  EXPECT_DOUBLE_EQ(r[0], 0.25);                 // 1/4
-  EXPECT_DOUBLE_EQ(r[1], -2.0);                 // 1/-0.5
-  (void)inf;
-}
-
-// FRECPE .4S: NaN propagates.
-TEST_F(Arm64LiteTranslateRegionTest, FrecpeVec4SNaNPropagates) {
-  StoreVec4S(state_.cpu, 1, std::nanf(""), 1.0f, 1.0f, 1.0f);
-  static const uint32_t code[] = {FrecpeVec4S(0, 1)};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  uint32_t r[4];
-  std::memcpy(r, &state_.cpu.v[0], sizeof(r));
-  // NaN propagates: result lane 0 must have NaN bit pattern (exponent
-  // bits all 1, mantissa non-zero).
-  EXPECT_EQ((r[0] >> 23) & 0xFF, 0xFFu);
-  EXPECT_NE(r[0] & 0x7FFFFFu, 0u);
-  EXPECT_FLOAT_EQ(*reinterpret_cast<float*>(&r[1]), 1.0f);
-}
-
-// FRSQRTE .4S: positive lanes -> 1/sqrt; special cases (-x, +0, -0, NaN)
-// -> default qNaN per ARM spec.
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteVec4SMixed) {
-  StoreVec4S(state_.cpu, 1, 4.0f, -1.0f, 0.0f, std::nanf(""));
-  static const uint32_t code[] = {FrsqrteVec4S(0, 1)};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  uint32_t r[4];
-  std::memcpy(r, &state_.cpu.v[0], sizeof(r));
-  EXPECT_FLOAT_EQ(*reinterpret_cast<float*>(&r[0]), 0.5f);  // 1/sqrt(4)
-  EXPECT_EQ(r[1], 0x7FC00000u);                  // -1 -> default qNaN
-  EXPECT_EQ(r[2], 0x7FC00000u);                  // +0 -> default qNaN
-  EXPECT_EQ(r[3], 0x7FC00000u);                  // NaN -> default qNaN
-}
-
-// FRSQRTE .4S: -0 also returns default qNaN (not -inf).
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteVec4SNegZero) {
-  StoreVec4S(state_.cpu, 1, -0.0f, 16.0f, 0.25f, 1.0f);
-  static const uint32_t code[] = {FrsqrteVec4S(0, 1)};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  uint32_t r[4];
-  std::memcpy(r, &state_.cpu.v[0], sizeof(r));
-  EXPECT_EQ(r[0], 0x7FC00000u);                  // -0 -> default qNaN
-  EXPECT_FLOAT_EQ(*reinterpret_cast<float*>(&r[1]), 0.25f);   // 1/sqrt(16)
-  EXPECT_FLOAT_EQ(*reinterpret_cast<float*>(&r[2]), 2.0f);    // 1/sqrt(0.25)
-  EXPECT_FLOAT_EQ(*reinterpret_cast<float*>(&r[3]), 1.0f);    // 1/sqrt(1)
-}
-
-// FRSQRTE .2S: Q=0 upper-zero invariant.
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteVec2SUpperZero) {
-  StoreVec4S(state_.cpu, 0, std::nanf(""), std::nanf(""),
-             std::nanf(""), std::nanf(""));
-  StoreVec4S(state_.cpu, 1, 4.0f, 16.0f, 100.0f, 100.0f);
-  static const uint32_t code[] = {FrsqrteVec2S(0, 1)};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  float r[4];
-  LoadVec4S(state_.cpu, 0, r);
-  EXPECT_FLOAT_EQ(r[0], 0.5f);                  // 1/sqrt(4)
-  EXPECT_FLOAT_EQ(r[1], 0.25f);                 // 1/sqrt(16)
-  EXPECT_EQ(r[2], 0.0f);
-  EXPECT_EQ(r[3], 0.0f);
-}
-
-// FRSQRTE .2D: FP64 mixed positive / negative / NaN.
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteVec2DMixed) {
-  StoreVec2D(state_.cpu, 1, 4.0, std::nan(""));
-  static const uint32_t code[] = {FrsqrteVec2D(0, 1)};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  uint64_t r[2];
-  std::memcpy(r, &state_.cpu.v[0], sizeof(r));
-  EXPECT_DOUBLE_EQ(*reinterpret_cast<double*>(&r[0]), 0.5);  // 1/sqrt(4)
-  EXPECT_EQ(r[1], 0x7FF8000000000000ULL);                    // NaN -> qNaN
-}
-
-// FRSQRTE .2D: negative input returns default qNaN.
-TEST_F(Arm64LiteTranslateRegionTest, FrsqrteVec2DNegative) {
-  StoreVec2D(state_.cpu, 1, -3.0, 0.0625);
-  static const uint32_t code[] = {FrsqrteVec2D(0, 1)};
-  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
-  uint64_t r[2];
-  std::memcpy(r, &state_.cpu.v[0], sizeof(r));
-  EXPECT_EQ(r[0], 0x7FF8000000000000ULL);                    // -3 -> qNaN
-  EXPECT_DOUBLE_EQ(*reinterpret_cast<double*>(&r[1]), 4.0); // 1/sqrt(0.0625)
 }
 
 // SQABS / SQNEG vector JIT (B/H/S widths, .2D bails).
@@ -50679,6 +50255,70 @@ TEST_F(Arm64LiteTranslateRegionTest, FaddpV2D) {
   std::memcpy(out, &state_.cpu.v[0], sizeof(out));
   EXPECT_EQ(out[0], 3.0);  // 1+2
   EXPECT_EQ(out[1], 7.0);  // 3+4
+}
+
+// FRECPE / FRSQRTE bail in lite: Arm defines their results as 8-bit table estimates
+// (FPRecipEstimate, FPRSqrtEstimate), which x86 cannot produce. Interp-vs-EXPECTED, with the
+// values an arm64 CPU gives.
+TEST_F(Arm64LiteTranslateRegionTest, FrecpeFrsqrteBailInterpVsExpected) {
+  static const uint32_t kFrecpeS[] = {0x5EA1D800};     // frecpe s0, s0
+  static const uint32_t kFrsqrteS[] = {0x7EA1D800};    // frsqrte s0, s0
+  static const uint32_t kFrecpeD[] = {0x5EE1D800};     // frecpe d0, d0
+  static const uint32_t kFrsqrteD[] = {0x7EE1D800};    // frsqrte d0, d0
+  static const uint32_t kFrecpeV4S[] = {0x4EA1D800};   // frecpe v0.4s, v0.4s
+  static const uint32_t kFrsqrteV4S[] = {0x6EA1D800};  // frsqrte v0.4s, v0.4s
+  EXPECT_FALSE(Run(kFrecpeS, ToGuestAddr(kFrecpeS) + sizeof(kFrecpeS)));
+  EXPECT_FALSE(Run(kFrsqrteS, ToGuestAddr(kFrsqrteS) + sizeof(kFrsqrteS)));
+  EXPECT_FALSE(Run(kFrecpeD, ToGuestAddr(kFrecpeD) + sizeof(kFrecpeD)));
+  EXPECT_FALSE(Run(kFrsqrteD, ToGuestAddr(kFrsqrteD) + sizeof(kFrsqrteD)));
+  EXPECT_FALSE(Run(kFrecpeV4S, ToGuestAddr(kFrecpeV4S) + sizeof(kFrecpeV4S)));
+  EXPECT_FALSE(Run(kFrsqrteV4S, ToGuestAddr(kFrsqrteV4S) + sizeof(kFrsqrteV4S)));
+
+  const struct {
+    uint32_t in, frecpe, frsqrte;
+  } kF32[] = {
+      {0x40000000, 0x3EFF8000, 0x3F348000},  // 2.0: 0.49902344, 0.70507813
+      {0x3F800000, 0x3F7F8000, 0x3F7F8000},  // 1.0: 0.99804688 both
+      {0x40800000, 0x3E7F8000, 0x3EFF8000},  // 4.0
+      {0x40400000, 0x3EAA8000, 0x3F138000},  // 3.0
+      {0x00000000, 0x7F800000, 0x7F800000},  // +0: +Inf both
+      {0xBF800000, 0xBF7F8000, 0x7FC00000},  // -1.0: FRSQRTE gives the default NaN
+  };
+  for (const auto& c : kF32) {
+    state_.cpu.v[0] = ~__uint128_t{0};
+    *reinterpret_cast<uint32_t*>(&state_.cpu.v[0]) = c.in;
+    Interpret(kFrecpeS[0]);
+    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), c.frecpe) << std::hex << c.in;
+    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0] >> 64), 0u);
+    state_.cpu.v[0] = c.in;
+    Interpret(kFrsqrteS[0]);
+    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), c.frsqrte) << std::hex << c.in;
+
+    const __uint128_t lanes = (__uint128_t{c.in} << 96) | (__uint128_t{c.in} << 64) |
+                              (__uint128_t{c.in} << 32) | c.in;
+    state_.cpu.v[0] = lanes;
+    Interpret(kFrecpeV4S[0]);
+    EXPECT_EQ(static_cast<uint32_t>(state_.cpu.v[0] >> 96), c.frecpe) << std::hex << c.in;
+    state_.cpu.v[0] = lanes;
+    Interpret(kFrsqrteV4S[0]);
+    EXPECT_EQ(static_cast<uint32_t>(state_.cpu.v[0] >> 96), c.frsqrte) << std::hex << c.in;
+  }
+
+  const struct {
+    uint64_t in, frecpe, frsqrte;
+  } kF64[] = {
+      {0x4000000000000000, 0x3FDFF00000000000, 0x3FE6900000000000},  // 2.0
+      {0x4010000000000000, 0x3FCFF00000000000, 0x3FDFF00000000000},  // 4.0
+      {0x0000000000000000, 0x7FF0000000000000, 0x7FF0000000000000},  // +0: +Inf both
+  };
+  for (const auto& c : kF64) {
+    state_.cpu.v[0] = c.in;
+    Interpret(kFrecpeD[0]);
+    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), c.frecpe) << std::hex << c.in;
+    state_.cpu.v[0] = c.in;
+    Interpret(kFrsqrteD[0]);
+    EXPECT_EQ(static_cast<uint64_t>(state_.cpu.v[0]), c.frsqrte) << std::hex << c.in;
+  }
 }
 
 }  // namespace

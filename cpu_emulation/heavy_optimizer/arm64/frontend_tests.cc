@@ -4528,14 +4528,6 @@ constexpr uint32_t FsqrtVec(bool dbl, bool q, uint8_t rd, uint8_t rn) {
   return AdvSimdTwoRegMisc(q, /*u=*/true, /*size=*/static_cast<uint8_t>(0b10 | dbl),
                            /*opcode=*/0b11111, rd, rn);
 }
-constexpr uint32_t FrecpeVec(bool dbl, bool q, uint8_t rd, uint8_t rn) {
-  return AdvSimdTwoRegMisc(q, /*u=*/false, /*size=*/static_cast<uint8_t>(0b10 | dbl),
-                           /*opcode=*/0b11101, rd, rn);
-}
-constexpr uint32_t FrsqrteVec(bool dbl, bool q, uint8_t rd, uint8_t rn) {
-  return AdvSimdTwoRegMisc(q, /*u=*/true, /*size=*/static_cast<uint8_t>(0b10 | dbl),
-                           /*opcode=*/0b11101, rd, rn);
-}
 // FCVTL (opcode=10111, U=0) / FCVTN (opcode=10110, U=0), size=01 = FP32<->FP64.
 // Q selects FCVTL2/FCVTN2 (high-half variant).
 constexpr uint32_t FcvtlVec(bool q, uint8_t rd, uint8_t rn) {
@@ -4678,10 +4670,6 @@ static_assert(FnegVec(true, true, 0, 1) == 0x6EE0F820u);    // fneg v0.2d, v1.2d
 static_assert(FsqrtVec(false, true, 0, 1) == 0x6EA1F820u);  // fsqrt v0.4s, v1.4s
 static_assert(FsqrtVec(true, true, 0, 1) == 0x6EE1F820u);   // fsqrt v0.2d, v1.2d
 static_assert(FsqrtVec(false, false, 0, 1) == 0x2EA1F820u); // fsqrt v0.2s, v1.2s
-static_assert(FrecpeVec(false, true, 0, 1) == 0x4EA1D820u); // frecpe v0.4s, v1.4s
-static_assert(FrsqrteVec(false, true, 0, 1) == 0x6EA1D820u);// frsqrte v0.4s, v1.4s
-static_assert(FrecpeVec(true, true, 0, 1) == 0x4EE1D820u);  // frecpe v0.2d, v1.2d
-static_assert(FrsqrteVec(true, true, 0, 1) == 0x6EE1D820u); // frsqrte v0.2d, v1.2d
 static_assert(FcvtlVec(false, 0, 1) == 0x0E617820u);        // fcvtl v0.2d, v1.2s
 static_assert(FcvtlVec(true, 0, 1) == 0x4E617820u);         // fcvtl2 v0.2d, v1.4s
 static_assert(FcvtnVec(false, 0, 1) == 0x0E616820u);        // fcvtn v0.2s, v1.2d
@@ -7683,60 +7671,6 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Fcvtxn2Vec4S) {
   ASSERT_TRUE(ok);
   EXPECT_EQ(VLo64(&state_, 0), 0x1111111122222222ULL);          // preserved
   EXPECT_EQ(VUpperHi64(&state_, 0), 0x3F8000013FC00000ULL);     // {0x3FC00000, 0x3F800001}
-}
-
-// FRECPE v0.4s: 1.0/x per lane (full precision, matches interpreter).
-TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpeVec4S) {
-  static const uint32_t code[] = {FrecpeVec(/*dbl=*/false, /*q=*/true, 0, 1)};
-  SetV128(&state_, 1, 0x4080000040000000ULL, 0x3F000000C1000000ULL);
-  SetV128(&state_, 0, 0xAAAAAAAAAAAAAAAAULL, 0xCCCCCCCCCCCCCCCCULL);
-  GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
-  bool ok = false;
-  RunRegion(&state_, code, end_pc, &ok);
-  ASSERT_TRUE(ok);
-  // {0.5, 0.25, -0.125, 2.0} = {0x3F000000,0x3E800000,0xBE000000,0x40000000}.
-  EXPECT_EQ(VLo64(&state_, 0), 0x3E8000003F000000ULL);
-  EXPECT_EQ(VUpperHi64(&state_, 0), 0x40000000BE000000ULL);
-}
-
-// FRSQRTE v0.4s: 1/sqrt(x), with (x<=0 || NaN) -> default qNaN (0x7FC00000).
-TEST_F(Arm64HeavyOptimizerFrontendTest, FrsqrteVec4S) {
-  static const uint32_t code[] = {FrsqrteVec(/*dbl=*/false, /*q=*/true, 0, 1)};
-  SetV128(&state_, 1, 0x4180000040800000ULL, 0x3E800000BF800000ULL);
-  SetV128(&state_, 0, 0xAAAAAAAAAAAAAAAAULL, 0xCCCCCCCCCCCCCCCCULL);
-  GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
-  bool ok = false;
-  RunRegion(&state_, code, end_pc, &ok);
-  ASSERT_TRUE(ok);
-  // {0.5, 0.25, qNaN, 2.0} = {0x3F000000,0x3E800000,0x7FC00000,0x40000000}.
-  EXPECT_EQ(VLo64(&state_, 0), 0x3E8000003F000000ULL);
-  EXPECT_EQ(VUpperHi64(&state_, 0), 0x400000007FC00000ULL);
-}
-
-// FRECPE v0.2d (incl. a negative lane: 1/-4 = -0.25).
-TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpeVec2D) {
-  static const uint32_t code[] = {FrecpeVec(/*dbl=*/true, /*q=*/true, 0, 1)};
-  SetV128(&state_, 1, 0x4000000000000000ULL, 0xC010000000000000ULL);
-  SetV128(&state_, 0, 0xAAAAAAAAAAAAAAAAULL, 0xCCCCCCCCCCCCCCCCULL);
-  GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
-  bool ok = false;
-  RunRegion(&state_, code, end_pc, &ok);
-  ASSERT_TRUE(ok);
-  EXPECT_EQ(VLo64(&state_, 0), 0x3FE0000000000000ULL);   // 0.5
-  EXPECT_EQ(VUpperHi64(&state_, 0), 0xBFD0000000000000ULL);  // -0.25
-}
-
-// FRSQRTE v0.2d: negative lane -> default qNaN (0x7FF8000000000000).
-TEST_F(Arm64HeavyOptimizerFrontendTest, FrsqrteVec2DNaN) {
-  static const uint32_t code[] = {FrsqrteVec(/*dbl=*/true, /*q=*/true, 0, 1)};
-  SetV128(&state_, 1, 0xC000000000000000ULL, 0x4010000000000000ULL);
-  SetV128(&state_, 0, 0xAAAAAAAAAAAAAAAAULL, 0xCCCCCCCCCCCCCCCCULL);
-  GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
-  bool ok = false;
-  RunRegion(&state_, code, end_pc, &ok);
-  ASSERT_TRUE(ok);
-  EXPECT_EQ(VLo64(&state_, 0), 0x7FF8000000000000ULL);   // qNaN
-  EXPECT_EQ(VUpperHi64(&state_, 0), 0x3FE0000000000000ULL);  // 0.5
 }
 
 // SQABS v0.4s: per-lane saturating signed abs; INT_MIN -> INT_MAX.
@@ -18256,6 +18190,24 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UshlVec16BBails) {
   static const uint32_t code[] = {0x6e224420u};  // ushl v0.16b, v1.16b, v2.16b
   state_.cpu.insn_addr = ToGuestAddr(code);
   EXPECT_FALSE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
+}
+
+// FRECPE / FRSQRTE must bail: Arm defines their results as 8-bit table estimates
+// (FPRecipEstimate, FPRSqrtEstimate), which x86 cannot produce; the interpreter computes them.
+TEST_F(Arm64HeavyOptimizerFrontendTest, FrecpeFrsqrteVecBail) {
+  static const uint32_t kInsns[] = {
+      0x4EA1D820,  // frecpe v0.4s, v1.4s
+      0x6EA1D820,  // frsqrte v0.4s, v1.4s
+      0x4EE1D820,  // frecpe v0.2d, v1.2d
+      0x6EE1D820,  // frsqrte v0.2d, v1.2d
+  };
+  for (const uint32_t& insn : kInsns) {
+    state_.cpu.insn_addr = ToGuestAddr(&insn);
+    MachineCode mc;
+    auto [stop, ok, n] = HeavyOptimizeRegion(
+        ToGuestAddr(&insn), &mc, HeavyOptimizeParams{.end_pc = ToGuestAddr(&insn) + sizeof(insn)});
+    EXPECT_EQ(n, 0u) << std::hex << insn;
+  }
 }
 
 }  // namespace berberis
