@@ -195,6 +195,10 @@ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached) {
   CHECK_EQ(0, pthread_getattr_np(pthread_self(), &attr));
   CHECK_EQ(0, pthread_attr_getstacksize(&attr, &stack_size));
   CHECK_EQ(0, pthread_attr_getguardsize(&attr, &guard_size));
+  // region digitalis
+  // glibc's pthread_getattr_np allocates (the affinity cpuset); bionic's does not.
+  pthread_attr_destroy(&attr);
+  // endregion
   thread = GuestThread::CreatePthread(nullptr, stack_size, guard_size);
   CHECK(thread);
 
