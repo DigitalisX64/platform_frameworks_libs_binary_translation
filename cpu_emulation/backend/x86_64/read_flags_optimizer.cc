@@ -141,6 +141,34 @@ bool CheckPostLoopNode(MachineBasicBlock* bb, const MachineRegVector& regs) {
     }
   }
 
+  // region digitalis
+  // The checks above follow only direct copies of regs, and only into live_out. A post-loop
+  // block can also update a copy in place, or a copy of a copy (an AND or XOR of the ARM64 NZCV
+  // value that a fused B.cond moves into its successors). ReplaceFlagRegisters erases those
+  // COPYs and regenerates the flags before every use, so each use would see the fresh flags
+  // instead of the updated value. Follow copies of copies, reject any definition of regs or of a
+  // copy other than the COPY that creates it, and keep all of them out of live_out.
+  MachineRegVector flags_copies(regs.get_allocator());
+  auto is_flags = [&](MachineReg reg) {
+    return Contains(regs, reg) || Contains(flags_copies, reg);
+  };
+  for (auto* insn : bb->insn_list()) {
+    for (int i = 0; i < insn->NumRegOperands(); i++) {
+      if (is_flags(insn->RegAt(i)) && insn->RegKindAt(i).IsDef()) {
+        return false;
+      }
+    }
+    if ((insn->opcode() == kMachineOpCopy) && is_flags(insn->RegAt(1))) {
+      flags_copies.push_back(insn->RegAt(0));
+    }
+  }
+  for (auto r : bb->live_out()) {
+    if (Contains(flags_copies, r)) {
+      return false;
+    }
+  }
+  // endregion
+
   return true;
 }
 
