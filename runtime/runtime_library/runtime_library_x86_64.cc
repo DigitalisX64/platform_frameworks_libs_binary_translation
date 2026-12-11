@@ -29,18 +29,33 @@
 #define END_GENERATED_CODE(EXIT_INSN)                                   \
   asm(                                                                  \
       /* Sync insn_addr. */                                             \
-      "mov %%rax, %[InsnAddr](%%rbp)\n"                                 \
-      "cmpb $0, %[OptimizedABIEnabledFlag](%%rbp)\n"                    \
+      /* region digitalis */                                            \
+      /* "mov %%rax, %[InsnAddr](%%rbp)\n" */                           \
+      "mov %%rax, %c[InsnAddr](%%rbp)\n"                                \
+      /* "cmpb $0, %[OptimizedABIEnabledFlag](%%rbp)\n" */              \
+      "cmpb $0, %c[OptimizedABIEnabledFlag](%%rbp)\n"                   \
+      /* endregion */                                                   \
       "je 1f\n"                                                         \
-      "mov %%r8, %[X0](%%rbp)\n"                                        \
-      "mov %%r9, %[X1](%%rbp)\n"                                        \
-      "mov %%r10, %[X2](%%rbp)\n"                                       \
-      "mov %%r11, %[X3](%%rbp)\n"                                       \
-      "mov %%r12, %[X4](%%rbp)\n"                                       \
-      "mov %%r13, %[X5](%%rbp)\n"                                       \
+      /* region digitalis */                                            \
+      /* "mov %%r8, %[X0](%%rbp)\n" */                                  \
+      /* "mov %%r9, %[X1](%%rbp)\n" */                                  \
+      /* "mov %%r10, %[X2](%%rbp)\n" */                                 \
+      /* "mov %%r11, %[X3](%%rbp)\n" */                                 \
+      /* "mov %%r12, %[X4](%%rbp)\n" */                                 \
+      /* "mov %%r13, %[X5](%%rbp)\n" */                                 \
+      "mov %%r8, %c[X0](%%rbp)\n"                                       \
+      "mov %%r9, %c[X1](%%rbp)\n"                                       \
+      "mov %%r10, %c[X2](%%rbp)\n"                                      \
+      "mov %%r11, %c[X3](%%rbp)\n"                                      \
+      "mov %%r12, %c[X4](%%rbp)\n"                                      \
+      "mov %%r13, %c[X5](%%rbp)\n"                                      \
+      /* endregion */                                                   \
       "1:\n"                                                            \
       /* Set kOutsideGeneratedCode residence. */                        \
-      "movb %[OutsideGeneratedCode], %[Residence](%%rbp)\n"             \
+      /* region digitalis */                                            \
+      /* "movb %[OutsideGeneratedCode], %[Residence](%%rbp)\n" */       \
+      "movb %[OutsideGeneratedCode], %c[Residence](%%rbp)\n"            \
+      /* endregion */                                                   \
                                                                         \
       /* Set %rdi to the pointer to the guest state so that             \
        * we can perform a sibling call to functions like                \
@@ -59,24 +74,41 @@
       "pop %%rbx\n"                                                     \
       "pop %%rbp\n"                                                     \
       EXIT_INSN                                                         \
-      ::[InsnAddr] "p"(offsetof(berberis::ThreadState, cpu.insn_addr)), \
-      [OptimizedABIEnabledFlag] "p"(offsetof(berberis::ThreadState, is_optimized_inter_region_abi_enabled)), \
-      [X0] "p"(offsetof(berberis::ThreadState, cpu.x[0])),              \
-      [X1] "p"(offsetof(berberis::ThreadState, cpu.x[1])),              \
-      [X2] "p"(offsetof(berberis::ThreadState, cpu.x[8])),              \
-      [X3] "p"(offsetof(berberis::ThreadState, cpu.x[19])),             \
-      [X4] "p"(offsetof(berberis::ThreadState, cpu.x[30])),             \
-      [X5] "p"(offsetof(berberis::ThreadState, cpu.sp)),                \
-      [Residence] "p"(offsetof(berberis::ThreadState, residence)),      \
+      /* region digitalis */                                            \
+      /* ::[InsnAddr] "p"(offsetof(berberis::ThreadState, cpu.insn_addr)), */ \
+      ::[InsnAddr] "i"(offsetof(berberis::ThreadState, cpu.insn_addr)), \
+      /* [OptimizedABIEnabledFlag] "p"(offsetof(berberis::ThreadState, is_optimized_inter_region_abi_enabled)), */ \
+      [OptimizedABIEnabledFlag] "i"(offsetof(berberis::ThreadState, is_optimized_inter_region_abi_enabled)), \
+      /* [X0] "p"(offsetof(berberis::ThreadState, cpu.x[0])), */        \
+      /* [X1] "p"(offsetof(berberis::ThreadState, cpu.x[1])), */        \
+      /* [X2] "p"(offsetof(berberis::ThreadState, cpu.x[8])), */        \
+      /* [X3] "p"(offsetof(berberis::ThreadState, cpu.x[19])), */       \
+      /* [X4] "p"(offsetof(berberis::ThreadState, cpu.x[30])), */       \
+      /* [X5] "p"(offsetof(berberis::ThreadState, cpu.sp)), */          \
+      [X0] "i"(offsetof(berberis::ThreadState, cpu.x[0])),              \
+      [X1] "i"(offsetof(berberis::ThreadState, cpu.x[1])),              \
+      [X2] "i"(offsetof(berberis::ThreadState, cpu.x[8])),              \
+      [X3] "i"(offsetof(berberis::ThreadState, cpu.x[19])),             \
+      [X4] "i"(offsetof(berberis::ThreadState, cpu.x[30])),             \
+      [X5] "i"(offsetof(berberis::ThreadState, cpu.sp)),                \
+      /* [Residence] "p"(offsetof(berberis::ThreadState, residence)), */ \
+      [Residence] "i"(offsetof(berberis::ThreadState, residence)),      \
+      /* endregion */                                                   \
       [OutsideGeneratedCode] "J"(berberis::kOutsideGeneratedCode),      \
       [FrameSizeAtTranslatedCode] "J"(berberis::config::kFrameSizeAtTranslatedCode))
 #else  // defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 #define END_GENERATED_CODE(EXIT_INSN)                                   \
   asm(                                                                  \
       /* Sync insn_addr. */                                             \
-      "mov %%rax, %[InsnAddr](%%rbp)\n"                                 \
+      /* region digitalis */                                            \
+      /* "mov %%rax, %[InsnAddr](%%rbp)\n" */                           \
+      "mov %%rax, %c[InsnAddr](%%rbp)\n"                                \
+      /* endregion */                                                   \
       /* Set kOutsideGeneratedCode residence. */                        \
-      "movb %[OutsideGeneratedCode], %[Residence](%%rbp)\n"             \
+      /* region digitalis */                                            \
+      /* "movb %[OutsideGeneratedCode], %[Residence](%%rbp)\n" */       \
+      "movb %[OutsideGeneratedCode], %c[Residence](%%rbp)\n"            \
+      /* endregion */                                                   \
                                                                         \
       /* Set %rdi to the pointer to the guest state so that             \
        * we can perform a sibling call to functions like                \
@@ -95,8 +127,12 @@
       "pop %%rbx\n"                                                     \
       "pop %%rbp\n"                                                     \
       EXIT_INSN                                                         \
-      ::[InsnAddr] "p"(offsetof(berberis::ThreadState, cpu.insn_addr)), \
-      [Residence] "p"(offsetof(berberis::ThreadState, residence)),      \
+      /* region digitalis */                                            \
+      /* ::[InsnAddr] "p"(offsetof(berberis::ThreadState, cpu.insn_addr)), */ \
+      ::[InsnAddr] "i"(offsetof(berberis::ThreadState, cpu.insn_addr)), \
+      /* [Residence] "p"(offsetof(berberis::ThreadState, residence)), */ \
+      [Residence] "i"(offsetof(berberis::ThreadState, residence)),      \
+      /* endregion */                                                   \
       [OutsideGeneratedCode] "J"(berberis::kOutsideGeneratedCode),      \
       [FrameSizeAtTranslatedCode] "J"(berberis::config::kFrameSizeAtTranslatedCode))
 #endif  // defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
@@ -193,26 +229,50 @@ extern "C" {
     "mov %%rdi, %%rbp\n"  // kStateRegister, kOmitFramePointer
 
     // Set insn_addr.
-    "mov %[InsnAddr](%%rbp), %%rax\n"
+    // region digitalis
+    // "mov %[InsnAddr](%%rbp), %%rax\n"
+    "mov %c[InsnAddr](%%rbp), %%rax\n"
+    // endregion
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-    "movb $0, %[OptimizedABIEnabledFlag](%%rbp)\n"
+    // region digitalis
+    // "movb $0, %[OptimizedABIEnabledFlag](%%rbp)\n"
+    "movb $0, %c[OptimizedABIEnabledFlag](%%rbp)\n"
+    // endregion
 #endif  // defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
     // Set kInsideGeneratedCode residence.
-    "movb %[InsideGeneratedCode], %[Residence](%%rbp)\n"
+    // region digitalis
+    // "movb %[InsideGeneratedCode], %[Residence](%%rbp)\n"
+    "movb %[InsideGeneratedCode], %c[Residence](%%rbp)\n"
+    // endregion
 
     // Jump to entry
     "jmp *%%rsi"
-    ::[InsnAddr] "p"(offsetof(ThreadState, cpu.insn_addr)),
+    // region digitalis
+    // ::[InsnAddr] "p"(offsetof(ThreadState, cpu.insn_addr)),
+    ::[InsnAddr] "i"(offsetof(ThreadState, cpu.insn_addr)),
+    // endregion
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-    [OptimizedABIEnabledFlag] "p"(offsetof(berberis::ThreadState, is_optimized_inter_region_abi_enabled)),
-    [X0] "p"(offsetof(berberis::ThreadState, cpu.x[0])),
-    [X1] "p"(offsetof(berberis::ThreadState, cpu.x[1])),
-    [X2] "p"(offsetof(berberis::ThreadState, cpu.x[8])),
-    [X3] "p"(offsetof(berberis::ThreadState, cpu.x[19])),
-    [X4] "p"(offsetof(berberis::ThreadState, cpu.x[30])),
-    [X5] "p"(offsetof(berberis::ThreadState, cpu.sp)),
+    // region digitalis
+    // [OptimizedABIEnabledFlag] "p"(offsetof(berberis::ThreadState, is_optimized_inter_region_abi_enabled)),
+    // [X0] "p"(offsetof(berberis::ThreadState, cpu.x[0])),
+    // [X1] "p"(offsetof(berberis::ThreadState, cpu.x[1])),
+    // [X2] "p"(offsetof(berberis::ThreadState, cpu.x[8])),
+    // [X3] "p"(offsetof(berberis::ThreadState, cpu.x[19])),
+    // [X4] "p"(offsetof(berberis::ThreadState, cpu.x[30])),
+    // [X5] "p"(offsetof(berberis::ThreadState, cpu.sp)),
+    [OptimizedABIEnabledFlag] "i"(offsetof(berberis::ThreadState, is_optimized_inter_region_abi_enabled)),
+    [X0] "i"(offsetof(berberis::ThreadState, cpu.x[0])),
+    [X1] "i"(offsetof(berberis::ThreadState, cpu.x[1])),
+    [X2] "i"(offsetof(berberis::ThreadState, cpu.x[8])),
+    [X3] "i"(offsetof(berberis::ThreadState, cpu.x[19])),
+    [X4] "i"(offsetof(berberis::ThreadState, cpu.x[30])),
+    [X5] "i"(offsetof(berberis::ThreadState, cpu.sp)),
+    // endregion
 #endif  // defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-    [Residence] "p"(offsetof(ThreadState, residence)),
+    // region digitalis
+    // [Residence] "p"(offsetof(ThreadState, residence)),
+    [Residence] "i"(offsetof(ThreadState, residence)),
+    // endregion
     [InsideGeneratedCode] "J"(kInsideGeneratedCode),
     [FrameSizeAtTranslatedCode] "J"(config::kFrameSizeAtTranslatedCode));
   // clang-format on
@@ -222,9 +282,15 @@ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
   // clang-format off
   asm(
     // Sync insn_addr.
-    "mov %%rax, %[InsnAddr](%%rbp)\n"
+    // region digitalis
+    // "mov %%rax, %[InsnAddr](%%rbp)\n"
+    "mov %%rax, %c[InsnAddr](%%rbp)\n"
+    // endregion
     // Set kOutsideGeneratedCode residence.
-    "movb %[OutsideGeneratedCode], %[Residence](%%rbp)\n"
+    // region digitalis
+    // "movb %[OutsideGeneratedCode], %[Residence](%%rbp)\n"
+    "movb %[OutsideGeneratedCode], %c[Residence](%%rbp)\n"
+    // endregion
 
     // rbp holds the pointer to state which is the argument to the call.
     "mov %%rbp, %%rdi\n"
@@ -236,13 +302,23 @@ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
     "mov %%rax, %%rcx\n"
 
     // Set insn_addr.
-    "mov %[InsnAddr](%%rbp), %%rax\n"
+    // region digitalis
+    // "mov %[InsnAddr](%%rbp), %%rax\n"
+    "mov %c[InsnAddr](%%rbp), %%rax\n"
+    // endregion
     // Set kInsideGeneratedCode residence.
-    "movb %[InsideGeneratedCode], %[Residence](%%rbp)\n"
+    // region digitalis
+    // "movb %[InsideGeneratedCode], %[Residence](%%rbp)\n"
+    "movb %[InsideGeneratedCode], %c[Residence](%%rbp)\n"
+    // endregion
 
     "jmp *%%rcx\n"
-    ::[InsnAddr] "p"(offsetof(berberis::ThreadState, cpu.insn_addr)),
-    [Residence] "p"(offsetof(berberis::ThreadState, residence)),
+    // region digitalis
+    // ::[InsnAddr] "p"(offsetof(berberis::ThreadState, cpu.insn_addr)),
+    ::[InsnAddr] "i"(offsetof(berberis::ThreadState, cpu.insn_addr)),
+    // [Residence] "p"(offsetof(berberis::ThreadState, residence)),
+    [Residence] "i"(offsetof(berberis::ThreadState, residence)),
+    // endregion
     [OutsideGeneratedCode] "J"(berberis::kOutsideGeneratedCode),
     [InsideGeneratedCode] "J"(berberis::kInsideGeneratedCode),
     [FrameSizeAtTranslatedCode] "J"(berberis::config::kFrameSizeAtTranslatedCode));
