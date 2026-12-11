@@ -27,9 +27,15 @@
 #define END_GENERATED_CODE(EXIT_INSN)                                   \
   asm(                                                                  \
       /* Sync insn_addr. */                                             \
-      "mov %%rax, %[InsnAddr](%%rbp)\n"                                 \
+      /* region digitalis */                                            \
+      /* "mov %%rax, %[InsnAddr](%%rbp)\n" */                           \
+      "mov %%rax, %c[InsnAddr](%%rbp)\n"                                \
+      /* endregion */                                                   \
       /* Set kOutsideGeneratedCode residence. */                        \
-      "movb %[OutsideGeneratedCode], %[Residence](%%rbp)\n"             \
+      /* region digitalis */                                            \
+      /* "movb %[OutsideGeneratedCode], %[Residence](%%rbp)\n" */       \
+      "movb %[OutsideGeneratedCode], %c[Residence](%%rbp)\n"            \
+      /* endregion */                                                   \
                                                                         \
       /* Set %rdi to the pointer to the guest state so that             \
        * we can perform a sibling call to functions like                \
@@ -48,8 +54,12 @@
       "pop %%rbx\n"                                                     \
       "pop %%rbp\n"                                                     \
       EXIT_INSN                                                         \
-      ::[InsnAddr] "p"(offsetof(berberis::ThreadState, cpu.insn_addr)), \
-      [Residence] "p"(offsetof(berberis::ThreadState, residence)),      \
+      /* region digitalis */                                            \
+      /* ::[InsnAddr] "p"(offsetof(berberis::ThreadState, cpu.insn_addr)), */ \
+      ::[InsnAddr] "i"(offsetof(berberis::ThreadState, cpu.insn_addr)), \
+      /* [Residence] "p"(offsetof(berberis::ThreadState, residence)), */ \
+      [Residence] "i"(offsetof(berberis::ThreadState, residence)),      \
+      /* endregion */                                                   \
       [OutsideGeneratedCode] "J"(berberis::kOutsideGeneratedCode),      \
       [FrameSizeAtTranslatedCode] "J"(berberis::config::kFrameSizeAtTranslatedCode))
 // clang-format on
@@ -145,14 +155,24 @@ extern "C" {
     "mov %%rdi, %%rbp\n"  // kStateRegister, kOmitFramePointer
 
     // Set insn_addr.
-    "mov %[InsnAddr](%%rbp), %%rax\n"
+    // region digitalis
+    // "mov %[InsnAddr](%%rbp), %%rax\n"
+    "mov %c[InsnAddr](%%rbp), %%rax\n"
+    // endregion
     // Set kInsideGeneratedCode residence.
-    "movb %[InsideGeneratedCode], %[Residence](%%rbp)\n"
+    // region digitalis
+    // "movb %[InsideGeneratedCode], %[Residence](%%rbp)\n"
+    "movb %[InsideGeneratedCode], %c[Residence](%%rbp)\n"
+    // endregion
 
     // Jump to entry
     "jmp *%%rsi"
-    ::[InsnAddr] "p"(offsetof(ThreadState, cpu.insn_addr)),
-    [Residence] "p"(offsetof(ThreadState, residence)),
+    // region digitalis
+    // ::[InsnAddr] "p"(offsetof(ThreadState, cpu.insn_addr)),
+    ::[InsnAddr] "i"(offsetof(ThreadState, cpu.insn_addr)),
+    // [Residence] "p"(offsetof(ThreadState, residence)),
+    [Residence] "i"(offsetof(ThreadState, residence)),
+    // endregion
     [InsideGeneratedCode] "J"(kInsideGeneratedCode),
     [FrameSizeAtTranslatedCode] "J"(config::kFrameSizeAtTranslatedCode));
   // clang-format on
@@ -162,9 +182,15 @@ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
   // clang-format off
   asm(
     // Sync insn_addr.
-    "mov %%rax, %[InsnAddr](%%rbp)\n"
+    // region digitalis
+    // "mov %%rax, %[InsnAddr](%%rbp)\n"
+    "mov %%rax, %c[InsnAddr](%%rbp)\n"
+    // endregion
     // Set kOutsideGeneratedCode residence.
-    "movb %[OutsideGeneratedCode], %[Residence](%%rbp)\n"
+    // region digitalis
+    // "movb %[OutsideGeneratedCode], %[Residence](%%rbp)\n"
+    "movb %[OutsideGeneratedCode], %c[Residence](%%rbp)\n"
+    // endregion
 
     // rbp holds the pointer to state which is the argument to the call.
     "mov %%rbp, %%rdi\n"
@@ -176,13 +202,23 @@ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
     "mov %%rax, %%rcx\n"
 
     // Set insn_addr.
-    "mov %[InsnAddr](%%rbp), %%rax\n"
+    // region digitalis
+    // "mov %[InsnAddr](%%rbp), %%rax\n"
+    "mov %c[InsnAddr](%%rbp), %%rax\n"
+    // endregion
     // Set kInsideGeneratedCode residence.
-    "movb %[InsideGeneratedCode], %[Residence](%%rbp)\n"
+    // region digitalis
+    // "movb %[InsideGeneratedCode], %[Residence](%%rbp)\n"
+    "movb %[InsideGeneratedCode], %c[Residence](%%rbp)\n"
+    // endregion
 
     "jmp *%%rcx\n"
-    ::[InsnAddr] "p"(offsetof(berberis::ThreadState, cpu.insn_addr)),
-    [Residence] "p"(offsetof(berberis::ThreadState, residence)),
+    // region digitalis
+    // ::[InsnAddr] "p"(offsetof(berberis::ThreadState, cpu.insn_addr)),
+    ::[InsnAddr] "i"(offsetof(berberis::ThreadState, cpu.insn_addr)),
+    // [Residence] "p"(offsetof(berberis::ThreadState, residence)),
+    [Residence] "i"(offsetof(berberis::ThreadState, residence)),
+    // endregion
     [OutsideGeneratedCode] "J"(berberis::kOutsideGeneratedCode),
     [InsideGeneratedCode] "J"(berberis::kInsideGeneratedCode),
     [FrameSizeAtTranslatedCode] "J"(berberis::config::kFrameSizeAtTranslatedCode));
