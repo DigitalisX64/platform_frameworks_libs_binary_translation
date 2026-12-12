@@ -149,6 +149,33 @@ cc_library_static {
         "libberberis_guest_abi_arm64_headers",
     ],
 }
+
+cc_test_library {
+    name: "libberberis_guest_loader_arm64_unit_tests",
+    defaults: ["berberis_test_library_defaults_64"],
+    srcs: [
+        "arm64/guest_loader_arch.cc",
+        "arm64/guest_loader_arch_test.cc",
+    ],
+    local_include_dirs: ["."],
+    cflags: [
+        "-UNATIVE_BRIDGE_GUEST_ARCH_RISCV64",
+        "-DNATIVE_BRIDGE_GUEST_ARCH_ARM64",
+    ],
+    header_libs: [
+        "//frameworks/libs/native_bridge_support:native_bridge_guest_linker_headers",
+        "libberberis_base_headers",
+        "libberberis_calling_conventions_headers",
+        "libberberis_guest_abi_arm64_headers",
+        "libberberis_guest_abi_headers",
+        "libberberis_guest_loader_headers",
+        "libberberis_guest_state_arm64_headers",
+        "libberberis_guest_state_headers",
+        "libberberis_kernel_api_headers",
+        "libberberis_runtime_primitives_headers",
+        "libberberis_tinyloader_headers",
+    ],
+}
 // endregion
 
 cc_defaults {
