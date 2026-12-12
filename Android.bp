@@ -443,6 +443,7 @@ cc_test_host {
                 // arm64 one was defined but linked into nothing, so these
                 // never ran.
                 "libberberis_guest_abi_arm64_unit_tests",
+                "libberberis_guest_loader_arm64_unit_tests",
                 "libberberis_cpu_state_arm64_unit_test",
             ],
         },

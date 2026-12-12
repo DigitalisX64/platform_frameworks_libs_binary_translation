@@ -252,7 +252,10 @@ cc_test_library {
     srcs: [
         "arm64/guest_setjmp_test.cc",
         "arm64/guest_signal_action_dual_abi_test.cc",
+        "arm64/guest_signal_handling_glibc_test.cc",
+        "arm64/guest_thread_clone_glibc_test.cc",
         "arm64/ucontext_layout_test.cc",
+        "guest_thread_manager_test.cc",
     ],
     local_include_dirs: [
         ".",
@@ -272,6 +275,8 @@ cc_test_library {
         "libberberis_guest_os_primitives_arm64_headers",
         "libberberis_guest_state_headers",
         "libberberis_guest_state_arm64_headers",
+        "libberberis_runtime_headers",
+        "libberberis_runtime_primitives_headers",
     ],
 }
 // endregion

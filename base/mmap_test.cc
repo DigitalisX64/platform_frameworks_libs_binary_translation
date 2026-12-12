@@ -281,6 +281,44 @@ TEST_F(MmapCode32Test, RawForkAllocationAvoidsTheMallocLocksUsedByMapsScanning) 
   GTEST_SKIP() << "Bionic malloc_disable is required to hold the allocator locks";
 #endif
 }
+
+TEST_F(MmapCode32Test, ForkChildCanAllocateFromCodeWindow) {
+  void* parent_page = Allocate(kPageSize);
+  ASSERT_NE(parent_page, MAP_FAILED);
+  CheckRange(parent_page, kPageSize);
+  constexpr uint64_t kMagic = 0x5a5a5a5a12345678ULL;
+  *static_cast<uint64_t*>(parent_page) = kMagic;
+
+  pid_t child = fork();
+  ASSERT_NE(child, -1);
+  if (child == 0) {
+    if (*static_cast<uint64_t*>(parent_page) != kMagic) {
+      _exit(1);
+    }
+    void* child_page = Allocate(kPageSize);
+    if (child_page == MAP_FAILED || child_page == parent_page) {
+      _exit(2);
+    }
+    uintptr_t address = bit_cast<uintptr_t>(child_page);
+    if (address < kBegin || address + kPageSize > kEnd - kPageSize) {
+      _exit(3);
+    }
+    *static_cast<uint64_t*>(child_page) = 99;
+    MunmapOrDie(child_page, kPageSize);
+    _exit(0);
+  }
+
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = waitpid(child, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  EXPECT_EQ(waited, child);
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+  EXPECT_EQ(*static_cast<uint64_t*>(parent_page), kMagic);
+  MunmapOrDie(parent_page, kPageSize);
+}
 #endif
 // endregion
 

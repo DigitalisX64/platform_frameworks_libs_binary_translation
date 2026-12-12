@@ -26,6 +26,7 @@
 #include "berberis/base/gettid.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
+#include "berberis/guest_state/guest_state_opaque.h"
 
 #include "guest_thread_manager_impl.h"  // AttachCurrentThread, DetachCurrentThread
 #include "guest_thread_map.h"
@@ -133,6 +134,112 @@ TEST(GuestThreadManager, AttachCurrentThreadDoesNotLeak) {
 #pragma clang diagnostic pop
   // Without pthread_attr_destroy: about 200 KiB (glibc 2.44).
   EXPECT_LT(in_use_after - in_use_before, 16 * 1024);
+}
+
+TEST(GuestThreadManager, GlibcHostPthreadPassthrough) {
+  struct Result {
+    bool host_equal = false;
+    void* record = nullptr;
+    pid_t tid = 0;
+  };
+  Result res{};
+  pthread_t thread;
+  ASSERT_EQ(0, pthread_create(
+                   &thread,
+                   nullptr,
+                   [](void* arg) -> void* {
+                     auto* r = static_cast<Result*>(arg);
+                     r->tid = GettidSyscall();
+                     GuestThread* guest_thread = GetCurrentGuestThread();
+                     r->record = guest_thread->GetGlibcHostPthreadRecord();
+                     pthread_t self = pthread_self();
+                     r->host_equal = pthread_equal(self, ToHostPthread(self)) != 0;
+                     ReleaseGuestPthread(self);
+                     return nullptr;
+                   },
+                   &res));
+  ASSERT_EQ(0, pthread_join(thread, nullptr));
+  EXPECT_TRUE(res.host_equal);
+  EXPECT_EQ(nullptr, res.record);
+  EXPECT_EQ(nullptr, GuestThreadMap::GetInstance()->FindThread(res.tid));
+}
+
+TEST(GuestThreadManager, GlibcHostStaticTlsIsPerThreadTid) {
+  struct Slot {
+    pid_t tid = 0;
+    GuestAddr tls_addr = 0;
+    bool map_matches = false;
+  };
+  constexpr int kThreads = 4;
+  Slot slots[kThreads]{};
+  pthread_t threads[kThreads]{};
+  for (int i = 0; i < kThreads; ++i) {
+    ASSERT_EQ(0, pthread_create(
+                     &threads[i],
+                     nullptr,
+                     [](void* arg) -> void* {
+                       auto* s = static_cast<Slot*>(arg);
+                       s->tid = GettidSyscall();
+                       GuestThread* gt = GetCurrentGuestThread();
+                       s->tls_addr = GetTlsAddr(*gt->state());
+                       s->map_matches = (GuestThreadMap::GetInstance()->FindThread(s->tid) == gt);
+                       return nullptr;
+                     },
+                     &slots[i]));
+  }
+  for (int i = 0; i < kThreads; ++i) {
+    ASSERT_EQ(0, pthread_join(threads[i], nullptr));
+  }
+  for (int i = 0; i < kThreads; ++i) {
+    EXPECT_GT(slots[i].tid, 0);
+    EXPECT_EQ(static_cast<GuestAddr>(slots[i].tid), slots[i].tls_addr);
+    EXPECT_TRUE(slots[i].map_matches);
+    EXPECT_EQ(nullptr, GuestThreadMap::GetInstance()->FindThread(slots[i].tid));
+    for (int j = 0; j < i; ++j) {
+      EXPECT_NE(slots[i].tid, slots[j].tid);
+    }
+  }
+}
+
+TEST(GuestThreadManager, GlibcHostDetachAndReattachThread) {
+  struct Result {
+    pid_t tid = 0;
+    bool first_attached = false;
+    bool found_after_first_attach = false;
+    bool gone_after_detach = false;
+    bool second_attached = false;
+    bool found_after_second_attach = false;
+  };
+  Result res{};
+  pthread_t thread;
+  ASSERT_EQ(0, pthread_create(
+                   &thread,
+                   nullptr,
+                   [](void* arg) -> void* {
+                     auto* r = static_cast<Result*>(arg);
+                     r->tid = GettidSyscall();
+                     bool attached = false;
+                     GuestThread* t1 = AttachCurrentThread(false, &attached);
+                     r->first_attached = attached;
+                     r->found_after_first_attach =
+                         (t1 != nullptr && GuestThreadMap::GetInstance()->FindThread(r->tid) == t1);
+                     DetachCurrentThread();
+                     r->gone_after_detach =
+                         (GuestThreadMap::GetInstance()->FindThread(r->tid) == nullptr);
+                     GuestThread* t2 = AttachCurrentThread(true, &attached);
+                     r->second_attached = attached;
+                     r->found_after_second_attach =
+                         (t2 != nullptr && GuestThreadMap::GetInstance()->FindThread(r->tid) == t2);
+                     return nullptr;
+                   },
+                   &res));
+  ASSERT_EQ(0, pthread_join(thread, nullptr));
+  EXPECT_TRUE(res.first_attached);
+  EXPECT_TRUE(res.found_after_first_attach);
+  EXPECT_TRUE(res.gone_after_detach);
+  EXPECT_TRUE(res.second_attached);
+  EXPECT_TRUE(res.found_after_second_attach);
+  EXPECT_EQ(nullptr, GuestThreadMap::GetInstance()->FindThread(res.tid));
 }
 #endif
 
