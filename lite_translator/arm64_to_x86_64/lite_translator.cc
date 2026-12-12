@@ -148,7 +148,7 @@ void LiteTranslator::EmitRecoveryExits() {
     if (fix.is_double) {
       as_.Psllq(fix.t1, int8_t{51});
       as_.Pcmpeqd(fix.t1, {.base = as_.rbp, .disp = v});
-      as_.Pshufd(fix.t2, fix.t1, int8_t{0b10'11'00'01});  // both dwords of a lane must match
+      as_.Pshufd(fix.t2, fix.t1, static_cast<int8_t>(0b10'11'00'01));  // both dwords of a lane must match
       as_.Pand(fix.t1, fix.t2);
       as_.Psllq(fix.t1, int8_t{63});
     } else {

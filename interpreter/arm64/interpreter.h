@@ -9803,7 +9803,18 @@ class Interpreter {
   template <typename F>
   static F FpRoundToIntegral(F v, FpRound r) {
     switch (r) {
-      case FpRound::kNearest: return __builtin_roundeven(v);
+      case FpRound::kNearest: {
+        // Portable round-to-nearest-even (glibc 2.17 host sysroot lacks libm roundeven/roundevenf).
+        constexpr F kIntLimit =
+            static_cast<F>(uint64_t{1} << (sizeof(F) == 4 ? 23 : 52));
+        if (!std::isfinite(v) || std::fabs(v) >= kIntLimit) return v;
+        F t = std::trunc(v);
+        F rem = std::fabs(v - t);
+        if (rem > F{0.5} || (rem == F{0.5} && (static_cast<int64_t>(t) & 1) != 0)) {
+          return t + (v < F{0} ? F{-1} : F{1});
+        }
+        return t;
+      }
       case FpRound::kPlusInf: return std::ceil(v);
       case FpRound::kMinusInf: return std::floor(v);
       case FpRound::kZero: return std::trunc(v);

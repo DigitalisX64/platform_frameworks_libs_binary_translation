@@ -16433,7 +16433,8 @@ void HeavyOptimizerFrontend::FpNaNGuardResult(uint8_t rd, bool is_double) {
     builder_.Gen<x86_64::PsllqXRegImm>(dn.machine_reg(), int8_t{51});
     builder_.Gen<x86_64::PcmpeqdXRegXReg>(dn.machine_reg(), value.machine_reg());
     FpRegister swapped = AllocTempSimdReg();
-    builder_.Gen<x86_64::PshufdXRegXRegImm>(swapped.machine_reg(), dn.machine_reg(), int8_t{0b10'11'00'01});
+    builder_.Gen<x86_64::PshufdXRegXRegImm>(
+        swapped.machine_reg(), dn.machine_reg(), static_cast<int8_t>(0b10'11'00'01));
     builder_.Gen<x86_64::PandXRegXReg>(dn.machine_reg(), swapped.machine_reg());
     builder_.Gen<x86_64::PsllqXRegImm>(dn.machine_reg(), int8_t{63});
   } else {
