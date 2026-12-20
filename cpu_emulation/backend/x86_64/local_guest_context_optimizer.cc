@@ -54,32 +54,66 @@ ContextAccess GetContextAccess(const berberis::MachineInsn* insn) {
 
 using OffsetCounterMap = ArenaVector<std::pair<size_t, int>>;
 
-void LocalGuestContextOptimizer::UnmapOlderThan(size_t pos, RegType reg_type_to_unmap) {
-  MemRegUsageMap& mem_reg_map = context_map_.mem_reg_map;
-  RegLifetimeCounter& reg_counter = context_map_.reg_counter;
-  for (auto& mapping : mem_reg_map) {
-    if (!mapping.has_value()) {
-      continue;
-    }
-    auto reg_usage = mapping.value();
-    // Ignore immediates.
-    if (std::holds_alternative<uint64_t>(reg_usage.value)) {
-      continue;
-    } else if (std::holds_alternative<PredecessorReg>(reg_usage.value)) {
-      mapping = std::nullopt;
-      continue;
-    }
-
-    MachineReg mapped_reg = std::get<MachineReg>(reg_usage.value);
-    const auto& mapped_lifetime = reg_counter.GetLifetimeAt(mapped_reg);
-    if (mapped_lifetime.reg_type != reg_type_to_unmap) {
-      continue;
-    }
-
-    if (mapped_lifetime.end_pos <= pos) {
-      mapping = std::nullopt;
-    }
+// region digitalis
+void LocalGuestContextOptimizer::SetMapping(size_t offset, MappedRegUsage usage) {
+  auto& slot = context_map_.mem_reg_map.at(offset);
+  if (!slot.has_value()) {
+    active_offsets_.push_back(offset);
   }
+  slot = usage;
+}
+
+// Only examine the occupied slots, not every byte of CPUState. No processing
+// order is required, so fill holes from the back and revisit the moved offset.
+template <typename Predicate>
+void LocalGuestContextOptimizer::RemoveMappingsIf(Predicate should_remove) {
+  for (size_t i = 0; i < active_offsets_.size();) {
+    auto& slot = context_map_.mem_reg_map[active_offsets_[i]];
+    if (!should_remove(slot->value)) {
+      ++i;
+      continue;
+    }
+    slot.reset();
+    active_offsets_[i] = active_offsets_.back();
+    active_offsets_.pop_back();
+  }
+}
+// endregion
+
+void LocalGuestContextOptimizer::UnmapOlderThan(size_t pos, RegType reg_type_to_unmap) {
+  // region digitalis
+  // MemRegUsageMap& mem_reg_map = context_map_.mem_reg_map;
+  // RegLifetimeCounter& reg_counter = context_map_.reg_counter;
+  // for (auto& mapping : mem_reg_map) {
+  //   if (!mapping.has_value()) {
+  //     continue;
+  //   }
+  //   auto reg_usage = mapping.value();
+  //   // Ignore immediates.
+  //   if (std::holds_alternative<uint64_t>(reg_usage.value)) {
+  //     continue;
+  //   } else if (std::holds_alternative<PredecessorReg>(reg_usage.value)) {
+  //     mapping = std::nullopt;
+  //     continue;
+  //   }
+  //   MachineReg mapped_reg = std::get<MachineReg>(reg_usage.value);
+  //   const auto& mapped_lifetime = reg_counter.GetLifetimeAt(mapped_reg);
+  //   if (mapped_lifetime.reg_type != reg_type_to_unmap) {
+  //     continue;
+  //   }
+  //   if (mapped_lifetime.end_pos <= pos) {
+  //     mapping = std::nullopt;
+  //   }
+  // }
+  RemoveMappingsIf([&](const MappedValue& value) {
+    if (const auto* reg = std::get_if<MachineReg>(&value)) {
+      const auto& lifetime = context_map_.reg_counter.GetLifetimeAt(*reg);
+      return lifetime.reg_type == reg_type_to_unmap && lifetime.end_pos <= pos;
+    }
+    // Drop inherited registers under pressure, but keep immediates.
+    return std::holds_alternative<PredecessorReg>(value);
+  });
+  // endregion
 }
 
 // region digitalis
@@ -92,18 +126,15 @@ void LocalGuestContextOptimizer::UnmapOlderThan(size_t pos, RegType reg_type_to_
 // Upstream's riscv64 frontend never redefines a register while it is mapped, so
 // this never fires for that guest.
 void LocalGuestContextOptimizer::InvalidateMappingsForDefs(const berberis::MachineInsn* insn) {
-  MemRegUsageMap& mem_reg_map = context_map_.mem_reg_map;
   for (int i = 0; i < insn->NumRegOperands(); i++) {
     if (!insn->RegKindAt(i).IsDef()) {
       continue;
     }
     MachineReg def_reg = insn->RegAt(i);
-    for (auto& mapping : mem_reg_map) {
-      if (mapping.has_value() && std::holds_alternative<MachineReg>(mapping.value().value) &&
-          std::get<MachineReg>(mapping.value().value) == def_reg) {
-        mapping = std::nullopt;
-      }
-    }
+    RemoveMappingsIf([def_reg](const MappedValue& value) {
+      const auto* reg = std::get_if<MachineReg>(&value);
+      return reg && *reg == def_reg;
+    });
   }
 }
 #endif
@@ -116,8 +147,14 @@ void LocalGuestContextOptimizer::RemoveLocalGuestContextAccesses() {
   nonloop_nodes = FindNonloopNodes(machine_ir_);
 
   for (auto* bb : machine_ir_->bb_list()) {
-    MemRegUsageMap& mem_reg_map = context_map_.mem_reg_map;
-    std::fill(mem_reg_map.begin(), mem_reg_map.end(), std::nullopt);
+    // region digitalis
+    // MemRegUsageMap& mem_reg_map = context_map_.mem_reg_map;
+    // std::fill(mem_reg_map.begin(), mem_reg_map.end(), std::nullopt);
+    for (uint32_t offset : active_offsets_) {
+      context_map_.mem_reg_map[offset].reset();
+    }
+    active_offsets_.clear();
+    // endregion
     InitMemRegMapFromPreds(bb);
     RegLifetimeCounter& reg_counter = context_map_.reg_counter;
     reg_counter.Count(bb);
@@ -187,21 +224,29 @@ bool LocalGuestContextOptimizer::EligibleForGlobalOpt(const MachineBasicBlockLis
 }
 
 void LocalGuestContextOptimizer::InitMemRegMapFromPreds(MachineBasicBlock* bb) {
-  MemRegUsageMap& mem_reg_map = context_map_.mem_reg_map;
+  // region digitalis
+  // MemRegUsageMap& mem_reg_map = context_map_.mem_reg_map;
+  // endregion
   if (bb->in_edges().size() == 1) {
     auto* pred_bb = bb->in_edges().front()->src();
     for (const auto& m : global_mappings_.at(pred_bb->id())) {
       if (std::holds_alternative<uint64_t>(m.value)) {
-        mem_reg_map.at(m.disp) = MappedRegUsage{.value = std::get<uint64_t>(m.value),
-                                                .last_store = std::nullopt,
-                                                .access = m.access};
+        // region digitalis
+        // mem_reg_map.at(m.disp) = MappedRegUsage{.value = std::get<uint64_t>(m.value),
+        //                                         .last_store = std::nullopt,
+        //                                         .access = m.access};
+        SetMapping(m.disp, {std::get<uint64_t>(m.value), std::nullopt, m.access});
+        // endregion
       } else if (std::holds_alternative<MachineReg>(m.value)) {
         // We convert it to a predecessor reg here so we know that we need to
         // add it to live_in/out later if we use it.
-        mem_reg_map.at(m.disp) =
-            MappedRegUsage{.value = PredecessorReg{std::get<MachineReg>(m.value)},
-                           .last_store = std::nullopt,
-                           .access = m.access};
+        // region digitalis
+        // mem_reg_map.at(m.disp) =
+        //     MappedRegUsage{.value = PredecessorReg{std::get<MachineReg>(m.value)},
+        //                    .last_store = std::nullopt,
+        //                    .access = m.access};
+        SetMapping(m.disp, {PredecessorReg{std::get<MachineReg>(m.value)}, std::nullopt, m.access});
+        // endregion
       }
       // else ignore PredecessorRegs.
     }
@@ -248,7 +293,7 @@ std::optional<MachineReg> LocalGuestContextOptimizer::ReplaceGetAndUpdateMap(
   auto access = GetContextAccess(*insn_it);
   if (!mem_reg_map[disp].has_value() || mem_reg_map[disp].value().access.size < access.size ||
       mem_reg_map[disp].value().access.is_simd != access.is_simd) {
-    mem_reg_map[disp] = {dst, {}, access};
+    SetMapping(disp, {dst, {}, access});
   // endregion
     return std::nullopt;
   }
@@ -309,7 +354,7 @@ void LocalGuestContextOptimizer::ReplacePutAndUpdateMap(MachineBasicBlock* bb,
     new_value = insn->RegAt(1);
   }
   // region digitalis
-  mem_reg_map[disp] = {new_value, {insn_it}, GetContextAccess(*insn_it)};
+  SetMapping(disp, {new_value, {insn_it}, store_access});
   // endregion
 }
 

@@ -60,6 +60,58 @@ int CountCopies(MachineBasicBlock* bb) {
   return copies;
 }
 
+TEST(MachineIRForwardCopiesTest, VexInputsUseOriginalValues) {
+  Arena arena;
+  MachineIR ir(&arena);
+  MachineIRBuilder builder(&ir);
+  auto* bb = ir.NewBasicBlock();
+  builder.StartBasicBlock(bb);
+  auto lhs = ir.AllocVReg(), rhs = ir.AllocVReg();
+  auto a = ir.AllocVReg(), b = ir.AllocVReg();
+  builder.Gen<Copy>(a, lhs, kMeta<&kXmmReg>);
+  builder.Gen<Copy>(b, rhs, kMeta<&kXmmReg>);
+  auto* mul = builder.Gen<VmulpsXRegXRegXReg>(ir.AllocVReg(), a, b);
+  builder.Gen<Jump>(kNullGuestAddr);
+  ForwardSingleUseCopies(&ir);
+  EXPECT_EQ(CountCopies(bb), 0);
+  EXPECT_EQ(mul->RegAt(1), lhs);
+  EXPECT_EQ(mul->RegAt(2), rhs);
+}
+
+TEST(MachineIRForwardCopiesTest, PreserveCopyWhenSourceChanges) {
+  Arena arena;
+  MachineIR ir(&arena);
+  MachineIRBuilder builder(&ir);
+  auto* bb = ir.NewBasicBlock();
+  builder.StartBasicBlock(bb);
+  auto src = ir.AllocVReg(), tmp = ir.AllocVReg();
+  builder.Gen<Copy>(tmp, src, kMeta<&kGeneralReg64>);
+  builder.Gen<Copy>(src, ir.AllocVReg(), kMeta<&kGeneralReg64>);
+  auto* mov = builder.Gen<MovqRegReg>(ir.AllocVReg(), tmp);
+  builder.Gen<Jump>(kNullGuestAddr);
+  ForwardSingleUseCopies(&ir);
+  EXPECT_EQ(mov->RegAt(1), tmp);
+}
+
+TEST(MachineIRForwardCopiesTest, PreserveEarlyClobberAndLiveOut) {
+  Arena arena;
+  MachineIR ir(&arena);
+  MachineIRBuilder builder(&ir);
+  auto* bb = ir.NewBasicBlock();
+  builder.StartBasicBlock(bb);
+  auto src = ir.AllocVReg(), tmp = ir.AllocVReg(), live = ir.AllocVReg();
+  builder.Gen<Copy>(tmp, src, kMeta<&kGeneralReg64>);
+  auto* early = builder.Gen<EarlyClobberTestInsn>(tmp, src);
+  builder.Gen<Copy>(live, src, kMeta<&kGeneralReg64>);
+  auto* mov = builder.Gen<MovqRegReg>(ir.AllocVReg(), live);
+  builder.Gen<Jump>(kNullGuestAddr);
+  bb->live_out().push_back(live);
+  ForwardSingleUseCopies(&ir);
+  EXPECT_EQ(CountCopies(bb), 2);
+  EXPECT_EQ(early->RegAt(0), tmp);
+  EXPECT_EQ(mov->RegAt(1), live);
+}
+
 TEST(MachineIRRenameCopyUsesOrderTest, UseOfRegisterTheSameInsnRedefines) {
   Arena arena;
   MachineIR machine_ir(&arena);
