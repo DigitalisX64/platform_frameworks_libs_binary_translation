@@ -4,6 +4,7 @@
 
 #include "gtest/gtest.h"
 
+#include <iterator>
 #include <string>
 
 #include "berberis/backend/code_emitter.h"
@@ -78,6 +79,43 @@ TEST(MachineIRForwardCopiesTest, VexInputsUseOriginalValues) {
   EXPECT_EQ(mul->RegAt(2), rhs);
 }
 
+TEST(MachineIRForwardCopiesTest, KeepZeroExtensionOnlyWhenUpperBitsAreUsed) {
+  Arena arena;
+  MachineIR ir(&arena);
+  MachineIRBuilder builder(&ir);
+  auto* bb = ir.NewBasicBlock();
+  builder.StartBasicBlock(bb);
+  auto src = ir.AllocVReg(), tmp = ir.AllocVReg(), low = ir.AllocVReg(), wide = ir.AllocVReg();
+  builder.Gen<Copy>(tmp, src, kMeta<&kGeneralReg64>);
+  builder.Gen<MovlRegReg>(low, tmp);
+  auto* narrow_cmp = builder.Gen<CmplRegImm>(low, 42, kMachineRegFLAGS);
+  auto* extend = builder.Gen<MovlRegReg>(wide, src);
+  auto* wide_cmp = builder.Gen<CmpqRegImm>(wide, 42, kMachineRegFLAGS);
+  builder.Gen<Jump>(kNullGuestAddr);
+  ForwardSingleUseCopies(&ir);
+  EXPECT_EQ(narrow_cmp->RegAt(0), src);
+  EXPECT_EQ(wide_cmp->RegAt(0), wide);
+  EXPECT_EQ(extend->RegAt(1), src);
+  EXPECT_EQ(bb->insn_list().size(), 4u);
+}
+
+TEST(MachineIRForwardCopiesTest, KeepZeroExtensionBeforeGeneralReg32Copy) {
+  Arena arena;
+  MachineIR ir(&arena);
+  MachineIRBuilder builder(&ir);
+  auto* bb = ir.NewBasicBlock();
+  builder.StartBasicBlock(bb);
+  auto src = ir.AllocVReg(), low = ir.AllocVReg(), other = ir.AllocVReg();
+  auto* extend = builder.Gen<MovlRegReg>(low, src);
+  auto* narrow = builder.Gen<Copy>(other, low, kMeta<&kGeneralReg32>);
+  builder.Gen<CmpqRegImm>(other, 0, kMachineRegFLAGS);
+  builder.Gen<Jump>(kNullGuestAddr);
+  ForwardSingleUseCopies(&ir);
+  ASSERT_EQ(bb->insn_list().size(), 4u);
+  EXPECT_EQ(extend->RegAt(0), low);
+  EXPECT_EQ(narrow->RegAt(1), low);
+}
+
 TEST(MachineIRForwardCopiesTest, PreserveCopyWhenSourceChanges) {
   Arena arena;
   MachineIR ir(&arena);
@@ -111,6 +149,62 @@ TEST(MachineIRForwardCopiesTest, PreserveEarlyClobberAndLiveOut) {
   EXPECT_EQ(early->RegAt(0), tmp);
   EXPECT_EQ(mov->RegAt(1), live);
 }
+
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// Model the copies RenameVRegs inserts for the two paths of a fused B.cond.
+void CheckFlagCaptureAfterDCE(bool keep_store) {
+  Arena arena;
+  MachineIR ir(&arena);
+  MachineIRBuilder builder(&ir);
+  auto* pred = ir.NewBasicBlock();
+  auto* taken = ir.NewBasicBlock();
+  auto* fallthrough = ir.NewBasicBlock();
+  auto flags = ir.AllocVReg(), raw = ir.AllocVReg();
+  builder.StartBasicBlock(pred);
+  auto* cmp = builder.Gen<CmpqRegImm>(MachineRegs::kRBX, 1, flags);
+  auto* read = builder.Gen<ReadFlagsWithOverflow>(raw, flags);
+  auto* branch = builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, taken, fallthrough, flags);
+  pred->live_out().push_back(raw);
+  for (auto* succ : {taken, fallthrough}) {
+    ir.AddEdge(pred, succ);
+    builder.StartBasicBlock(succ);
+    succ->live_in().push_back(raw);
+    auto copy = ir.AllocVReg();
+    builder.Gen<Copy>(copy, raw, kMeta<&kGeneralReg32>);
+    if (keep_store && succ == fallthrough) {
+      builder.Gen<MovwOpReg>({.base = kMachineRegRBP}, copy);
+    }
+    builder.Gen<Jump>(kNullGuestAddr);
+  }
+  ASSERT_EQ(CheckMachineIR(ir), kMachineIRCheckSuccess);
+  RemoveDeadCode(&ir);
+  EXPECT_EQ(CheckMachineIR(ir), kMachineIRCheckSuccess);
+  EXPECT_EQ(CountCopies(taken), 0);
+  EXPECT_EQ(CountCopies(fallthrough), keep_store ? 1 : 0);
+  ASSERT_EQ(pred->insn_list().size(), keep_store ? 3u : 2u);
+  EXPECT_EQ(pred->insn_list().front(), cmp);
+  EXPECT_EQ(pred->insn_list().back(), branch);
+  if (keep_store) {
+    EXPECT_EQ(*std::next(pred->insn_list().begin()), read);
+    ASSERT_EQ(pred->live_out().size(), 1u);
+    ASSERT_EQ(fallthrough->live_in().size(), 1u);
+    EXPECT_EQ(pred->live_out().front(), raw);
+    EXPECT_EQ(fallthrough->live_in().front(), raw);
+  } else {
+    EXPECT_TRUE(pred->live_out().empty());
+    EXPECT_TRUE(taken->live_in().empty());
+    EXPECT_TRUE(fallthrough->live_in().empty());
+  }
+}
+
+TEST(MachineIRForwardCopiesTest, DropFlagCaptureAfterBothSuccessorCopiesDie) {
+  CheckFlagCaptureAfterDCE(false);
+}
+
+TEST(MachineIRForwardCopiesTest, KeepFlagCaptureWhenOneSuccessorReadsIt) {
+  CheckFlagCaptureAfterDCE(true);
+}
+#endif
 
 TEST(MachineIRRenameCopyUsesOrderTest, UseOfRegisterTheSameInsnRedefines) {
   Arena arena;

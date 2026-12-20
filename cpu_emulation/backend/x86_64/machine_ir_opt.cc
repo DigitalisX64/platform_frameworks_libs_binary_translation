@@ -14,8 +14,14 @@
  * limitations under the License.
  */
 
+// region digitalis
+#include <algorithm>
+// endregion
 #include <bitset>
 #include <iterator>
+// region digitalis
+#include <utility>
+// endregion
 
 #include "berberis/backend/x86_64/context_liveness_analyzer.h"
 #include "berberis/backend/x86_64/machine_ir.h"
@@ -80,10 +86,20 @@ void SetInsnResultsUnused(const berberis::MachineInsn* insn, RegUsageBitSet& is_
   }
 }
 
-void SetInsnArgumentsUsed(const berberis::MachineInsn* insn, RegUsageBitSet& is_reg_used) {
+// region digitalis
+// void SetInsnArgumentsUsed(const berberis::MachineInsn* insn, RegUsageBitSet& is_reg_used) {
+void SetInsnArgumentsUsed(const berberis::MachineInsn* insn,
+                          RegUsageBitSet& is_reg_used,
+                          RegUsageBitSet* inputs = nullptr) {
+// endregion
   for (int i = 0; i < insn->NumRegOperands(); ++i) {
     if (insn->RegKindAt(i).IsInput()) {
       is_reg_used.Set(insn->RegAt(i));
+      // region digitalis
+      if (inputs) {
+        inputs->Set(insn->RegAt(i));
+      }
+      // endregion
     }
   }
 }
@@ -105,6 +121,13 @@ void RemoveNopCopyAndMovq(MachineIR* machine_ir) {
 
 void RemoveDeadCode(MachineIR* machine_ir) {
   RegUsageBitSet is_reg_used(machine_ir);
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  RegUsageBitSet inputs(machine_ir);
+  ArenaVector<std::pair<MachineBasicBlock*, MachineInsnList::iterator>> flag_reads(
+      machine_ir->arena());
+#endif
+// endregion
 
   for (auto* bb : machine_ir->bb_list()) {
     is_reg_used.ResetAll();
@@ -125,9 +148,52 @@ void RemoveDeadCode(MachineIR* machine_ir) {
       }
 
       SetInsnResultsUnused(insn, is_reg_used);
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+      SetInsnArgumentsUsed(insn, is_reg_used, &inputs);
+      if (insn->opcode() == kMachineOpReadFlagsWithOverflow && !insn->has_side_effects()) {
+        flag_reads.emplace_back(bb, insn_it.base());
+      }
+#else
+// endregion
       SetInsnArgumentsUsed(insn, is_reg_used);
+// region digitalis
+#endif
+// endregion
     }  // For insn in bb
   }    // For bb in IR
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // Fused B.cond materializes NZCV in both successors. If DCE removed
+  // both consumers, the old live_out still keeps LAHF/SETO in the
+  // predecessor. Only remove captures with no remaining input anywhere
+  // in the region, including recovery paths and use-def operands.
+  if (flag_reads.empty()) {
+    return;
+  }
+  auto& dead_flags = is_reg_used;
+  dead_flags.ResetAll();
+  bool removed = false;
+  for (auto [bb, it] : flag_reads) {
+    MachineReg raw = (*it)->RegAt(0);
+    if (!inputs[raw]) {
+      dead_flags.Set(raw);
+      bb->insn_list().erase(it);
+      removed = true;
+    }
+  }
+  if (removed) {
+    auto prune = [&](MachineRegVector& regs) {
+      auto dead = [&](MachineReg reg) { return reg.IsVReg() && dead_flags[reg]; };
+      regs.erase(std::remove_if(regs.begin(), regs.end(), dead), regs.end());
+    };
+    for (auto* bb : machine_ir->bb_list()) {
+      prune(bb->live_in());
+      prune(bb->live_out());
+    }
+  }
+#endif
+// endregion
 }
 
 void ChangeBranchTarget(MachineBasicBlock* bb,
