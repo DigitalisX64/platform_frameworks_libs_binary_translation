@@ -19,10 +19,12 @@
 
 #include <array>
 #include <bitset>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "berberis/assembler/common.h"
@@ -33,6 +35,7 @@
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/platform.h"
 
@@ -481,6 +484,52 @@ class LiteTranslator {
   void StoreVReg(unsigned v, SimdRegister xmm) {
     as_.Movdqu({.base = Assembler::rbp, .disp = VRegOffset(v)}, xmm);
   }
+  // Forward one committed result to an immediately following instruction.
+  // Lite only enters at the region start (including its sole loop header).
+  // Both guest and emitted PCs must be consecutive: even an intervening
+  // NaN guard can overwrite an XMM or correct the stored result out of line.
+  // A scalar may only reuse a value with the required upper bytes zero.
+  void StoreFpResult(unsigned v, SimdRegister xmm, unsigned bytes, size_t fma_path = 0) {
+    StoreVReg(v, xmm);
+    last_fp_ = {pc_ + 4, as_.pc(), v, bytes, xmm, fma_path};
+  }
+  bool CanForwardFp(unsigned v, unsigned bytes) const {
+    return last_fp_.guest == v && last_fp_.bytes <= bytes && last_fp_.next_pc == pc_ &&
+           last_fp_.end_offset == as_.pc();
+  }
+
+  SimdRegister ForwardedFp() {
+    // The slow helper writes Vd in memory and clobbers caller-saved XMMs.
+    // Reload just this result on that path, only if there is a consumer.
+    if (last_fp_.fma_path) fma_slow_paths_[last_fp_.fma_path - 1].reload = last_fp_.xmm;
+    return last_fp_.xmm;
+  }
+
+  // Use the actual temporary assigned to the preceding result. Swap the
+  // host destinations, never the guest operands (in particular for FSUB).
+  void LoadFpBinary(SimdRegister& n, SimdRegister& m, unsigned rn, unsigned rm, unsigned bytes) {
+    SimdRegister reused = no_simd_register;
+    if (CanForwardFp(rn, bytes)) {
+      reused = ForwardedFp();
+      if (reused == m) std::swap(n, m);
+    } else if (CanForwardFp(rm, bytes)) {
+      reused = ForwardedFp();
+      if (reused == n) std::swap(n, m);
+    }
+    if (reused != no_simd_register) CHECK(reused == n || reused == m);
+    auto load = [&](SimdRegister dst, unsigned v) {
+      if (dst == reused) return;
+      if (bytes == 4)
+        as_.Movss(dst, {.base = as_.rbp, .disp = VRegOffset(v)});
+      else if (bytes == 8)
+        as_.Movsd(dst, {.base = as_.rbp, .disp = VRegOffset(v)});
+      else
+        LoadVReg(dst, v);
+    };
+    load(n, rn);
+    load(m, rm);
+  }
+
   // Zero the upper 64 bits (Q=0 / D-register semantics).
   void MaskLow64(SimdRegister xmm) {
     as_.Pslldq(xmm, int8_t{8});
@@ -614,9 +663,13 @@ class LiteTranslator {
     return true;
   }
 
-  // explicit marker for FP-affecting paths that don't go
-  // through AllocTempSimdReg (e.g. a future scalar FP path that directly uses
-  // a fixed XMM register). Currently unused; kept for forward use.
+  void EmitFmaSingle(uint32_t args);
+  void EmitFmaVectorSingle(uint32_t args);
+  using CallerSavedRegs = std::bitset<16>;
+  CallerSavedRegs CaptureCallerSavedRegs();
+  void CallFmaSingle(uint32_t args, CallerSavedRegs saved);
+
+  // A host helper may perform FP arithmetic without allocating an XMM register.
   void MarkFpDirty() { fp_dirty_ = true; }
 
   // Wraps the translation of an instruction whose host lowering only moves
@@ -859,6 +912,15 @@ class LiteTranslator {
   std::array<std::optional<GuestAddr>, 16> known_addresses_{};
   RegisterFileMaintainer<Register, kNumGuestRegs> gp_maintainer_;
   Allocator<SimdRegister> simd_allocator_;
+  struct LastFpResult {
+    GuestAddr next_pc;
+    uint32_t end_offset;
+    unsigned guest;
+    unsigned bytes;
+    SimdRegister xmm;
+    size_t fma_path;  // One-based index, stable across vector reallocations.
+  };
+  LastFpResult last_fp_{0, 0, 32, 0, no_simd_register, 0};
   const LiteTranslateParams params_;
   bool is_region_end_reached_;
   // see constructor comment.
@@ -883,6 +945,14 @@ class LiteTranslator {
     bool is_double;
   };
   std::vector<NaNSignFix> nan_sign_fixes_;
+  struct FmaSlowPath {
+    AssemblerBase::Label* entry;
+    AssemblerBase::Label* resume;
+    uint32_t args;
+    CallerSavedRegs saved;
+    SimdRegister reload = no_simd_register;
+  };
+  std::vector<FmaSlowPath> fma_slow_paths_;
 
   std::vector<RecoveryExit> recovery_exits_;
   // In-region loop state (see LoopEntryState).

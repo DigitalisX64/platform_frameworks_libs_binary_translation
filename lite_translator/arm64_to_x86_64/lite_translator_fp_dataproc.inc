@@ -450,36 +450,30 @@
 
     SimdRegister xmm_val = AllocTempSimdReg();
     if (!success()) { return; }
-    SimdRegister xmm_zero = AllocTempSimdReg();
-    if (!success()) { return; }
-
-    // Load src first (in case dst == src).
-    if (is_double) {
+    const unsigned bytes = is_double ? 8 : 4;
+    if (CanForwardFp(args.rn, bytes)) {
+      xmm_val = ForwardedFp();
+    } else if (is_double) {
       as_.Movsd(xmm_val, {.base = Assembler::rbp, .disp = src_offset});
     } else {
       as_.Movss(xmm_val, {.base = Assembler::rbp, .disp = src_offset});
     }
-    // Zero the full 128-bit dst register.
-    as_.Pxor(xmm_zero, xmm_zero);
-    as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_zero);
-    // Operate in place on lane 0 of xmm_val (upper lanes were zeroed by
-    // MOVSS/MOVSD from memory; SQRTSS/SQRTSD and ROUNDSS/ROUNDSD preserve
-    // the upper lanes of the dest).
+    // A forwarded scalar and a memory MOVSS/MOVSD both clear the upper
+    // bytes. SQRT and ROUND preserve them; commit once after the operation.
     if (is_double) {
       if (is_sqrt) {
         as_.Sqrtsd(xmm_val, xmm_val);
       } else {
         as_.Roundsd(xmm_val, xmm_val, round_imm);
       }
-      as_.Movsd({.base = Assembler::rbp, .disp = dst_offset}, xmm_val);
     } else {
       if (is_sqrt) {
         as_.Sqrtss(xmm_val, xmm_val);
       } else {
         as_.Roundss(xmm_val, xmm_val, round_imm);
       }
-      as_.Movss({.base = Assembler::rbp, .disp = dst_offset}, xmm_val);
     }
+    StoreFpResult(args.rd, xmm_val, bytes);
   }
 
   // ARM FMAX/FMIN/FMAXNM/FMINNM on every FP32 (or FP64) lane of `xn` and `xm`,
@@ -588,10 +582,7 @@
     if (!success()) { return; }
 
     // Load operands.
-    if (is_double) {
-      as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
-      as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
-    } else if (is_half) {
+    if (is_half) {
       as_.Pxor(xmm_n, xmm_n);
       as_.Pinsrw(xmm_n, {.base = Assembler::rbp, .disp = src_n_off}, int8_t{0});
       as_.Vcvtph2ps(xmm_n, xmm_n);
@@ -599,8 +590,7 @@
       as_.Pinsrw(xmm_m, {.base = Assembler::rbp, .disp = src_m_off}, int8_t{0});
       as_.Vcvtph2ps(xmm_m, xmm_m);
     } else {
-      as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
-      as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
+      LoadFpBinary(xmm_n, xmm_m, args.rn, args.rm, is_double ? 8 : 4);
     }
 
     // Perform operation: result in xmm_n. FP16 reuses the SS form because the
@@ -624,10 +614,8 @@
         break;
       // scalar FMAX / FMIN / FMAXNM / FMINNM run the packed sequence of
       // EmitArmFpMinMax (the SS/SD scalar MAX/MIN mnemonics are not exposed
-      // in the Berberis x86 assembler). For S/D only lane 0 matters
-      // (Movss/Movsd writes lane 0 only); for H the upper lanes are
-      // pre-zeroed by Pxor+Pinsrw, so lanes 1..3 stay +0 and the F16C narrow
-      // produces zero in FP16 lanes 1..3, matching the AArch64 Hd zero-extend.
+      // in the Berberis x86 assembler). Both inputs have +0 in every
+      // unused lane, so min/max preserves +0 there, including for H.
       case 0b0100:  // FMAX
       case 0b0101:  // FMIN
       case 0b0110:  // FMAXNM
@@ -674,21 +662,9 @@
       return;
     }
 
-    // Zero dest register, then store result.
-    SimdRegister zero = AllocTempSimdReg();
-    if (zero == no_simd_register) {
-      // Can reuse xmm_m since we're done with it.
-      as_.Pxor(xmm_m, xmm_m);
-      as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_m);
-    } else {
-      as_.Pxor(zero, zero);
-      as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, zero);
-    }
-    if (is_double) {
-      as_.Movsd({.base = Assembler::rbp, .disp = dst_off}, xmm_n);
-    } else {
-      as_.Movss({.base = Assembler::rbp, .disp = dst_off}, xmm_n);
-    }
+    // Memory MOVSS/MOVSD clear unused bytes. The scalar operations
+    // preserve them, and FNMUL flips only the low lane's sign.
+    StoreFpResult(args.rd, xmm_n, is_double ? 8 : 4);
   }
 
   void FpCompare(const Decoder::FpCompareArgs& args) {

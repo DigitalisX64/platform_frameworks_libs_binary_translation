@@ -32,6 +32,10 @@
 #include <cstdint>
 #include <utility>
 
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
+
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/interpreter.h"
@@ -72,6 +76,158 @@ class Arm64InterpreterOnlyTest : public ::testing::Test {
     EXPECT_EQ(vreg_pair.second, (hi));           \
   } while (0)
 
+// (1 + 2^-12)^2 - 1 is 2^-11 + 2^-24. Rounding the product to
+// binary32 before the subtraction would lose the last term.
+TEST_F(Arm64InterpreterOnlyTest, FmaSingleIndexedFused) {
+  for (bool subtract : {false, true}) {
+    SetVReg(1, 0x3f800800u, 0);
+    SetVReg(2, 0, 0x3f80080000000000ULL);
+    const uint32_t acc = subtract ? 0x3f800000u : 0xbf800000u;
+    const uint32_t expected = subtract ? 0xba000400u : 0x3a000400u;
+    SetVReg(0, acc, ~uint64_t{0});
+    Interpret(subtract ? 0x5fa25820u : 0x5fa21820u);  // FMLS/FMLA S0, S1, V2.S[3]
+    EXPECT_VREG(0, expected, 0u);
+    SetVReg(0, acc, ~uint64_t{0});
+    RunFmaSingle(&state_, PackFmaSingleArgs(0, 1, 2, 0, subtract, false, 3));
+    EXPECT_VREG(0, expected, 0u);
+  }
+}
+
+TEST_F(Arm64InterpreterOnlyTest, FmaSingleAliasingAndWidth) {
+  // FMLA V0.4S, V0.4S, V0.S[0]. Every lane must consume the original 2.
+  SetVReg(0, 0x4040000040000000ULL, 0x40a0000040800000ULL);
+  RunFmaSingle(&state_, PackFmaSingleArgs(0, 0, 0, 0, false, false, 0, 2, true));
+  EXPECT_VREG(0, 0x4110000040c00000ULL, 0x4170000041400000ULL);
+  // FMLS V0.2S, V0.2S, V0.2S. Inactive signaling NaNs must not raise IOC.
+  SetVReg(0, 0x400000003f800000ULL, 0x7f8000017f800001ULL);
+  RunFmaSingle(&state_, PackFmaSingleArgs(0, 0, 0, 0, true, false, 0, 1));
+  EXPECT_VREG(0, 0xc000000000000000ULL, 0u);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, 0u);
+}
+
+TEST_F(Arm64InterpreterOnlyTest, FmaSingleZeroAndNaNs) {
+  constexpr auto op = PackFmaSingleArgs(0, 1, 2, 3, false, false);
+  SetVReg(1, 0x80000000u, 0);
+  SetVReg(2, 0x3f800000u, 0);
+  SetVReg(3, 0x80000000u, 0);
+  RunFmaSingle(&state_, op);
+  EXPECT_VREG(0, 0x80000000u, 0u);
+  SetVReg(1, 0x7f800123u, 0);
+  SetVReg(3, 0x7fc00456u, 0);
+  state_.cpu.emulated_fpsr = 1u << 27;
+  RunFmaSingle(&state_, op);
+  EXPECT_VREG(0, 0x7fc00123u, 0u);
+  EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | 1u);
+  state_.cpu.cached_fpcr = 1u << 25;
+  RunFmaSingle(&state_, op);
+  EXPECT_VREG(0, 0x7fc00000u, 0u);
+}
+
+#if defined(__x86_64__)
+TEST_F(Arm64InterpreterOnlyTest, FpsrDenormalInputNeedsFlush) {
+  // MXCSR.DE can be raised by CVTSS2SD when FZ is clear. Arm IDC
+  // needs an actual input flush. An existing IDC is sticky.
+  const auto saved = _mm_getcsr();
+  state_.cpu.cached_fpcr = 0;
+  for (uint32_t initial : {0u, 1u << 7}) {
+    for (uint32_t mask = 0; mask < 64; ++mask) {
+      state_.cpu.emulated_fpsr = initial;
+      _mm_setcsr(0x1f80 | mask);
+      Interpret(0xd53b4420);  // mrs x0, fpsr
+      _mm_setcsr(saved);
+      EXPECT_EQ(state_.cpu.x[0], initial | (mask & 1) | ((mask >> 1) & 0x1e));
+    }
+  }
+}
+
+TEST_F(Arm64InterpreterOnlyTest, FmaSingleRoundingBoundariesAndStickyFlags) {
+  constexpr uint32_t kQc = 1u << 27;
+  constexpr uint32_t kInexact = 1u << 4;
+  constexpr uint32_t kUnderflow = 1u << 3;
+  constexpr uint32_t kOverflow = 1u << 2;
+  auto check = [&](uint32_t fpcr,
+                   uint32_t n,
+                   uint32_t m,
+                   uint32_t a,
+                   uint32_t expected,
+                   uint32_t exceptions) {
+    SetVReg(1, n, 0);
+    SetVReg(2, m, 0);
+    SetVReg(3, a, 0);
+    const auto saved = _mm_getcsr();
+    state_.cpu.x[0] = fpcr;
+    Interpret(0xd51b4400);  // msr fpcr, x0
+    state_.cpu.x[0] = kQc;
+    Interpret(0xd51b4420);  // msr fpsr, x0
+    const auto before = _mm_getcsr();
+    RunFmaSingle(&state_, PackFmaSingleArgs(1, 1, 2, 3, false, false));
+    const auto after = _mm_getcsr();
+    Interpret(0xd53b4420);  // mrs x0, fpsr
+    _mm_setcsr(saved);
+    EXPECT_VREG(1, expected, 0u);
+    EXPECT_EQ(after & ~0x3fu, before & ~0x3fu);
+    EXPECT_EQ(state_.cpu.x[0], kQc | exceptions);
+  };
+
+  // The exact product is halfway between adjacent floats. The tiny
+  // addend moves it across the midpoint without changing its RN double.
+  for (uint32_t mode = 0; mode < 4; ++mode) {
+    SCOPED_TRACE(mode);
+    const uint32_t fpcr = mode << 22;
+    check(fpcr,
+          0x3f800800,
+          0x3f800800,
+          0x1c800000,
+          mode == 0 || mode == 1 ? 0x3f801001 : 0x3f801000,
+          kInexact);
+    check(fpcr, 0x3f800800, 0x3f800800, 0x9c800000, mode == 1 ? 0x3f801001 : 0x3f801000, kInexact);
+    check(fpcr,
+          0xbf800800,
+          0x3f800800,
+          0x9c800000,
+          mode == 0 || mode == 2 ? 0xbf801001 : 0xbf801000,
+          kInexact);
+    check(fpcr, 0x3f800000, 0x3f800000, 0xbf800000, mode == 2 ? 0x80000000 : 0, 0);
+  }
+  // The product is 2^-150 - 2^-182. The subnormal midpoint has all
+  // 29 low bits clear in binary64, unlike a normal binary32 midpoint.
+  check(0, 0x1a000080, 0x19ffff00, 0x00400001, 0x00400001, kUnderflow | kInexact);
+  check(0, 0x1a000080, 0x19ffff00, 0x80400001, 0x80400001, kUnderflow | kInexact);
+  check(0, 0x00800000, 0x00800000, 0x00400000, 0x00400000, kUnderflow | kInexact);
+  // A directed double addition can land on the smallest single exactly.
+  check(2u << 22, 0x00800000, 0x00800000, 1, 1, kUnderflow | kInexact);
+  check(3u << 22, 0x00800000, 0x00800000, 1, 1, kUnderflow | kInexact);
+  check(1u << 22, 0x80800000, 0x00800000, 0x80000001, 0x80000001, kUnderflow | kInexact);
+  check(0, 0x00800000, 0x3f000000, 0, 0x00400000, 0);
+  check(0, 0x7f7fffff, 0x40000000, 0, 0x7f800000, kOverflow | kInexact);
+  constexpr uint32_t kFz = 1u << 24;
+  constexpr uint32_t kIdc = 1u << 7;
+  constexpr uint32_t kIoc = 1u;
+  check(kFz, 1, 0x3f800000, 0, 0, kIdc);
+  for (uint32_t mode = 0; mode < 4; ++mode) {
+    SCOPED_TRACE(mode);
+    const uint32_t fpcr = kFz | (mode << 22);
+    // Tiny before rounding, even if the binary64 sum would round up to
+    // the smallest normal and raise inexact. FZ raises only UFC.
+    check(fpcr, 0x00800000, 0x3f000000, 0, 0, kUnderflow);
+    check(fpcr, 0x80800000, 0x00800000, 0x00800000, 0, kUnderflow);
+    check(fpcr, 0x00800000, 0x00800000, 0x80800000, 0x80000000, kUnderflow);
+    check(fpcr, 0x80800000, 0x34000001, 0x00800001, 0, kUnderflow);
+    check(fpcr, 0x80800000, 0x34000000, 0x00800001, 0x00800000, 0);
+    check(fpcr, 0x80800000, 0x3f800001, 0x00800000, 0x80000000, kUnderflow);
+    check(fpcr, 0x80800000, 0x3f800000, 0x00800000, mode == 2 ? 0x80000000 : 0, 0);
+  }
+  check(0, 0x80800000, 0x00800000, 0x00800000, 0x00800000, kUnderflow | kInexact);
+  // With FZ clear, a subnormal must not cause IDC, even through libm.
+  check(0, 0x7f800000, 1, 0, 0x7f800000, 0);
+  check(0, 0x80000001, 0x7f800000, 0, 0xff800000, 0);
+  check(0, 0x7f800000, 0x3f800000, 1, 0x7f800000, 0);
+  check(0, 0x7f800000, 1, 0x7fc00123, 0x7fc00123, 0);
+  check(0, 0x7f800000, 1, 0x7f800123, 0x7fc00123, kIoc);
+  check(kFz, 0x7f800000, 1, 0x7fc00123, 0x7fc00000, kIdc | kIoc);
+  check(kFz, 0x7f800000, 1, 0x7f800123, 0x7fc00123, kIdc | kIoc);
+}
+#endif
 
 // crc32b w0, w1, w2
 TEST_F(Arm64InterpreterOnlyTest, Crc32_crc32b) {

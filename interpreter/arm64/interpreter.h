@@ -3603,7 +3603,6 @@ class Interpreter {
       memcpy(&fa, &state_->cpu.v[ra], 4);
       // FMADD: Ra + Rn*Rm; FMSUB: Ra - Rn*Rm; FNMADD: -Ra - Rn*Rm (not -fma(): an exact zero
       // sum must be +0); FNMSUB: -Ra + Rn*Rm.
-      FpCheckFlushedInputs({fn, fm, fa});
       float result = FpMulAdd(o1 ? -fa : fa, o0 != o1 ? -fn : fn, fm);
       state_->cpu.v[rd] = 0;
       memcpy(&state_->cpu.v[rd], &result, 4);
@@ -8819,10 +8818,9 @@ class Interpreter {
           r = n_lane * m_lane;
           break;
         case Op::kFmla:
-          r = d_lane + n_lane * m_lane;
-          break;
         case Op::kFmls:
-          r = d_lane - n_lane * m_lane;
+          // Indexed scalar S is fused just like FMADD/FMSUB.
+          r = FpMulAdd(d_lane, args.opcode == Op::kFmls ? -n_lane : n_lane, m_lane);
           break;
         default:
           Undefined();
@@ -9553,6 +9551,8 @@ class Interpreter {
   }
 
  private:
+  friend void RunFmaSingle(ThreadState*, uint32_t);
+
   // Program host x86 MXCSR rounding mode + FTZ/DAZ from an ARM FPCR value.
   // FPSR exception-flag infrastructure: writing FPCR via MSR must
   // program MXCSR rounding mode + DAZ/FTZ. Called from the kFpcr MSR case.
@@ -9613,7 +9613,9 @@ class Interpreter {
   // exception state without per-op JIT instrumentation.
   //
   //   MXCSR[0] IE (invalid)   -> FPSR[0] IOC
-  //   MXCSR[1] DE (denormal)  -> FPSR[7] IDC
+  //   MXCSR[1] DE has no direct equivalent. It is raised when DAZ
+  //   is off. Arm IDC needs FZ enabled and an input actually flushed,
+  //   handled by FpCheckFlushedInputs before the arithmetic.
   //   MXCSR[2] ZE (div-zero)  -> FPSR[1] DZC
   //   MXCSR[3] OE (overflow)  -> FPSR[2] OFC
   //   MXCSR[4] UE (underflow) -> FPSR[3] UFC
@@ -9629,7 +9631,6 @@ class Interpreter {
     uint32_t exc = mxcsr & 0b111111u;
     uint32_t fpsr_add =
         (((exc >> 0) & 1u) << 0) |   // IE -> IOC
-        (((exc >> 1) & 1u) << 7) |   // DE -> IDC
         (((exc >> 2) & 1u) << 1) |   // ZE -> DZC
         (((exc >> 3) & 1u) << 2) |   // OE -> OFC
         (((exc >> 4) & 1u) << 3) |   // UE -> UFC
@@ -9769,9 +9770,28 @@ class Interpreter {
     return r == r ? r : FpProcessNaNs(ops);
   }
 
+#if defined(__x86_64__)
+  float FiniteFmaSingle(float n, float m, float a);
+  float SpecialFmaSingle(float n, float m, float a);
+#endif
+
   // Arm ARM FPMulAdd: addend + op1*op2 with one rounding. (Inf*0)+qNaN is the default NaN.
   template <typename F>
   F FpMulAdd(F addend, F op1, F op2) {
+    if constexpr (std::is_same_v<F, float>) {
+      FpCheckFlushedInputs({addend, op1, op2});
+#if defined(__x86_64__)
+      // Keep the interpreter and the JIT helper identical across a region
+      // boundary. Bionic fmaf may consult the x87 rounding mode.
+      auto finite = [](float x) {
+        return (std::bit_cast<uint32_t>(x) & 0x7f80'0000u) != 0x7f80'0000u;
+      };
+      if (finite(op1) && finite(op2) && finite(addend)) {
+        return FiniteFmaSingle(op1, op2, addend);
+      }
+      return SpecialFmaSingle(op1, op2, addend);
+#endif
+    }
     F r = std::fma(op1, op2, addend);
     if (r == r) return r;
     bool inf_times_zero = (std::isinf(op1) && op2 == F{0}) || (op1 == F{0} && std::isinf(op2));
