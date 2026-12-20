@@ -140,6 +140,27 @@ TEST_F(Arm64InterpreterOnlyTest, FpsrDenormalInputNeedsFlush) {
   }
 }
 
+// The interpreter can execute a whole instruction batch, including
+// indexed vectors that have their own JIT lowering. Check its actual
+// decoder path with an inactive signaling NaN above the low two lanes.
+TEST_F(Arm64InterpreterOnlyTest, FmaSingleIndexedVectorFpcr) {
+  for (auto op : {0x0f821020u, 0x0f825020u}) {  // FMLA/FMLS V0.2S, V1.2S, V2.S[0]
+    SetVReg(0, 0x3f800000u, ~uint64_t{0});
+    SetVReg(1, 0x7fc0123400000001ULL, 0x7f8000017f800001ULL);
+    SetVReg(2, 0x3f800000u, 0);
+    const auto saved = _mm_getcsr();
+    state_.cpu.x[0] = (1u << 24) | (1u << 25);
+    Interpret(0xd51b4400);  // MSR FPCR, X0
+    state_.cpu.x[0] = 1u << 27;
+    Interpret(0xd51b4420);  // MSR FPSR, X0
+    Interpret(op);
+    Interpret(0xd53b4420);  // MRS X0, FPSR
+    _mm_setcsr(saved);
+    EXPECT_VREG(0, 0x7fc000003f800000ULL, 0u);
+    EXPECT_EQ(state_.cpu.x[0], (1u << 27) | (1u << 7));
+  }
+}
+
 TEST_F(Arm64InterpreterOnlyTest, FmaSingleRoundingBoundariesAndStickyFlags) {
   constexpr uint32_t kQc = 1u << 27;
   constexpr uint32_t kInexact = 1u << 4;

@@ -8497,14 +8497,14 @@ class Interpreter {
           case Decoder::AdvSimdVecXIdxOpcode::kFmla: {
             float dst;
             memcpy(&dst, reinterpret_cast<uint8_t*>(&result) + i * 4, 4);
-            float r = std::fma(src, indexed, dst);  // FUSED (single rounding)
+            float r = FpMulAdd(dst, src, indexed);
             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &r, 4);
             break;
           }
           case Decoder::AdvSimdVecXIdxOpcode::kFmls: {
             float dst;
             memcpy(&dst, reinterpret_cast<uint8_t*>(&result) + i * 4, 4);
-            float r = std::fma(-src, indexed, dst);  // FUSED
+            float r = FpMulAdd(dst, -src, indexed);
             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &r, 4);
             break;
           }
