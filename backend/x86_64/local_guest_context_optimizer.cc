@@ -489,13 +489,25 @@ void RecoverySplitGetForwarder::ForwardInsn(const MachineBasicBlock* bb,
   // form the map does not model: forget every slot it could touch.
   for (int i = 0; i < insn->NumRegOperands(); i++) {
     if (insn->RegAt(i) == kCPUStatePointer) {
+      // Only [base + disp] has a known range. Unused displacement fields
+      // are uninitialized, and an index can alias any tracked slot.
+      auto mem_base_index = [](MachineOpcode opcode, size_t mem_idx) -> std::pair<bool, bool> {
+        int info = opcode >> (kLowMachineOpcodeBits + mem_idx * 2);
+        return {info & 1, info & 2};
+      };
+      auto [base, index] = mem_base_index(insn->opcode(), 0);
+      bool simple = base && !index;
+      for (size_t operand = 1; operand < 3; ++operand) {
+        auto [extra_base, extra_index] = mem_base_index(insn->opcode(), operand);
+        simple = simple && !extra_base && !extra_index;
+      }
+      if (!simple) {
+        InvalidateOverlapping(0, sizeof(CPUState));
+        return;
+      }
       constexpr int64_t kMaxAccessSize = 32;
       int64_t disp = static_cast<int32_t>(insn->disp());
       InvalidateOverlapping(disp, disp + kMaxAccessSize);
-      int64_t disp2 = static_cast<int32_t>(insn->disp2());
-      if (disp2 != 0) {
-        InvalidateOverlapping(disp2, disp2 + kMaxAccessSize);
-      }
       break;
     }
   }

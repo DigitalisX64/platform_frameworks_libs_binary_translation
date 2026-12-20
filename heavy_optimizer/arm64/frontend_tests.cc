@@ -2492,6 +2492,172 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, BranchCondOnSetterHostFlags) {
   }
 }
 
+TEST_F(Arm64HeavyOptimizerFrontendTest, UnsignedCompareNZCVRequiresProvenBound) {
+  auto check = [](std::initializer_list<uint32_t> code, bool expect_fold, bool local = false) {
+    Arena arena;
+    x86_64::MachineIR ir(&arena);
+    HeavyOptimizerFrontend frontend(&ir, ToGuestAddr(code.begin()));
+    SemanticsPlayer player(&frontend);
+    Decoder decoder(&player);
+    while (frontend.GetInsnAddr() < ToGuestAddr(code.end())) {
+      frontend.StartInsn();
+      auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
+      ASSERT_TRUE(frontend.success());
+      frontend.IncrementInsnAddr(size);
+    }
+    frontend.Finalize(frontend.GetInsnAddr());
+    unsigned folded = 0;
+    unsigned comparisons = 0;
+    for (auto* bb : ir.bb_list()) {
+      const MachineInsn* lhs = nullptr;
+      const MachineInsn* rhs = nullptr;
+      for (auto* insn : bb->insn_list()) {
+        if (insn->opcode() == kMachineOpMovlRegImm &&
+            x86_64::AsMachineInsnX86_64(insn)->imm() == CPUState::kFlagNegative) {
+          ++folded;
+        }
+        if (local &&
+            (insn->opcode() == kMachineOpCmplRegReg || insn->opcode() == kMachineOpCmpqRegReg)) {
+          ++comparisons;
+          for (const auto* get : {lhs, rhs}) {
+            ASSERT_NE(get, nullptr);
+            ASSERT_EQ(get->opcode(), kMachineOpMovqRegMemBaseDisp);
+            EXPECT_EQ(get->RegAt(1), x86_64::kMachineRegRBP);
+          }
+          EXPECT_EQ(lhs->RegAt(0), insn->RegAt(0));
+          EXPECT_EQ(rhs->RegAt(0), insn->RegAt(1));
+        }
+        lhs = rhs;
+        rhs = insn;
+      }
+    }
+    if (local) EXPECT_EQ(comparisons, 2u);
+    EXPECT_EQ(folded, expect_fold ? 1u : 0u);
+  };
+  constexpr uint32_t load = LdrhWuoff(1, 3, 0);
+  constexpr uint32_t add = AddImmX(0, 0, 1);
+  constexpr uint32_t cmp = SubsRegX(31, 0, 1);
+  constexpr uint32_t lo = Bcond(kCondCC, 8);
+  check({load, add, cmp, lo}, true, true);
+  check({LdrbWuoff(1, 3, 0), SubsRegW(31, 0, 1), Bcond(kCondCS, 8)}, true, true);
+  check({LdrWuoff(1, 3, 0), cmp, lo}, true);
+  check({CmpImmX(0, 42), lo}, true);
+  check({AddsImmX(31, 0, 42), lo}, false);                    // CMN -> CMP #-42
+  check({LdrWuoff(1, 3, 0), SubsRegW(31, 0, 1), lo}, false);  // bit 31 unknown
+  check({LdrXuoff(1, 3, 0), cmp, lo}, false);
+  check({load, AddImmX(1, 2, 1), cmp, lo}, false);  // bound overwritten
+  check({CbzX(2, 8), load, cmp, lo}, false);        // alternate entry at CMP
+  check({CbzX(2, 12), load, cmp, lo}, false);       // alternate entry at B.LO
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, UnsignedCompareNZCVBothEdges) {
+  uint16_t limit = 65535;
+  for (bool wide : {false, true}) {
+    for (uint8_t cond : {kCondCC, kCondCS}) {
+      const uint32_t cmp = wide ? SubsRegX(31, 0, 1) : SubsRegW(31, 0, 1);
+      const uint32_t code[] = {
+          LdrhWuoff(1, 3, 0), AddImmX(0, 0, 1), cmp, Bcond(cond, 8), MovzX(9, 1), MovzX(10, 2)};
+      const GuestAddr end = ToGuestAddr(code) + sizeof(code);
+      const uint64_t sign = uint64_t{1} << (wide ? 63 : 31);
+      const uint64_t values[] = {0, 65534, 65535, 65536, sign, UINT64_MAX};
+      for (uint64_t lhs : values) {
+        state_.cpu.x[0] = lhs - 1;
+        state_.cpu.x[3] = ToGuestAddr(&limit) | (0xa5ULL << 56);
+        state_.cpu.x[9] = 0;
+        state_.cpu.flags = kFlagsNZCVMask;
+        ASSERT_EQ(RunRegion(&state_, code, end), end);
+        EXPECT_EQ(state_.cpu.x[0], lhs);
+        EXPECT_EQ(state_.cpu.x[1], limit);
+        const auto nzcv = ExpectedNZCV({cmp, wide, FlagSetterCase::kSub}, lhs, limit);
+        EXPECT_EQ(state_.cpu.flags, nzcv);
+        EXPECT_EQ(state_.cpu.x[9] == 0, (cond == kCondCC) == (lhs < limit));
+      }
+    }
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, UnsignedCompareNZCVDirectEntries) {
+  for (int offset : {8, 12}) {
+    const uint32_t code[] = {CbzX(2, offset),
+                             LdrhWuoff(1, 3, 0),
+                             SubsRegX(31, 0, 1),
+                             Bcond(kCondCC, 8),
+                             MovzX(9, 1),
+                             MovzX(10, 2)};
+    const GuestAddr end = ToGuestAddr(code) + sizeof(code);
+    state_.cpu.x[0] = 0;
+    state_.cpu.x[1] = UINT64_MAX;
+    state_.cpu.x[2] = 0;
+    state_.cpu.x[9] = 0;
+    state_.cpu.flags = CPUState::kFlagOverflow;
+    ASSERT_EQ(RunRegion(&state_, code, end), end);
+    EXPECT_EQ(state_.cpu.x[9], 0u);
+    EXPECT_EQ(state_.cpu.flags, offset == 8 ? 0 : static_cast<int>(CPUState::kFlagOverflow));
+  }
+}
+
+// The guest compare's operands have already been read when the integer
+// arithmetic runs. A later write to X0 must not change the branch or NZCV.
+TEST_F(Arm64HeavyOptimizerFrontendTest, BranchCondAfterIndependentArithmetic) {
+  static const uint32_t code[] = {
+      SubsRegX(31, 0, 1),
+      AddImmX(0, 0, 1),
+      MaddX(3, 4, 5, 3),
+      Bcond(kCondNE, 8),
+      MovzX(6, 1),
+      MovzX(7, 2),
+  };
+  const GuestAddr end = ToGuestAddr(code) + sizeof(code);
+  for (uint64_t b : {0u, 1u}) {
+    state_.cpu.x[0] = 0;
+    state_.cpu.x[1] = b;
+    state_.cpu.x[3] = 10;
+    state_.cpu.x[4] = 3;
+    state_.cpu.x[5] = 7;
+    state_.cpu.x[6] = 0;
+    ASSERT_EQ(RunRegion(&state_, code, end), end);
+    EXPECT_EQ(state_.cpu.x[0], 1u);
+    EXPECT_EQ(state_.cpu.x[3], 31u);
+    EXPECT_EQ(state_.cpu.x[6], b == 0 ? 1u : 0u);
+    EXPECT_EQ(state_.cpu.flags,
+              b == 0 ? CPUState::kFlagZero | CPUState::kFlagCarry : CPUState::kFlagNegative);
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, BranchCondDelayRequiresSameBlockAndNoFlagUse) {
+  auto check = [](std::initializer_list<uint32_t> code, int expected_loads) {
+    Arena arena;
+    x86_64::MachineIR ir(&arena);
+    HeavyOptimizerFrontend frontend(&ir, ToGuestAddr(code.begin()));
+    SemanticsPlayer player(&frontend);
+    Decoder decoder(&player);
+    while (frontend.GetInsnAddr() < ToGuestAddr(code.end())) {
+      frontend.StartInsn();
+      auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
+      ASSERT_TRUE(frontend.success());
+      frontend.IncrementInsnAddr(size);
+    }
+    frontend.Finalize(frontend.GetInsnAddr());
+    int loads = 0;
+    for (auto* bb : ir.bb_list()) {
+      for (auto* insn : bb->insn_list()) {
+        loads += insn->opcode() == kMachineOpMovwRegMemBaseDisp;
+      }
+    }
+    EXPECT_EQ(loads, expected_loads);
+  };
+  constexpr uint32_t cmp = SubsRegX(31, 0, 1);
+  constexpr uint32_t add = AddImmX(2, 2, 1);
+  constexpr uint32_t madd = MaddX(3, 4, 5, 3) & 0x7fffffffu;
+  constexpr uint32_t bne = Bcond(kCondNE, 8);
+  check({cmp, add, madd, bne}, 0);
+  check({cmp, add, madd, UbfmW(4, 3, 2, 5), UbfmW(5, 3, 5, 11), madd, bne}, 0);
+  check({AndsImmX(31, 0, 0, 0), add, Bcond(kCondEQ, 8)}, 0);
+  check({CbzX(4, 8), cmp, add, madd, bne}, 1);   // Entry after the compare.
+  check({cmp, add, LdrXuoff(3, 1, 0), bne}, 1);  // Recovery needs NZCV.
+  check({cmp, add, CselX(2, 3, 4, kCondEQ), madd, bne}, 2);
+}
+
 // CBZ taken: X0 == 0 -> branch over code[2].
 TEST_F(Arm64HeavyOptimizerFrontendTest, CompareAndBranchCbzTaken) {
   static const uint32_t code[] = {

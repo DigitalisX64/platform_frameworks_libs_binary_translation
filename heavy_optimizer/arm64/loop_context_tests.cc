@@ -5,10 +5,16 @@
 
 #include "gtest/gtest.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 #include "berberis/assembler/machine_code.h"
+#include "berberis/backend/x86_64/machine_ir_builder.h"
+#include "berberis/backend/x86_64/machine_ir_check.h"
+#include "berberis/backend/x86_64/read_flags_optimizer.h"
+#include "berberis/base/arena_alloc.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
@@ -82,6 +88,80 @@ class Arm64HeavyLoopContextTest : public ::testing::Test {
 
   ThreadState state_{};
 };
+
+// A fused comparison can carry a flags value into the next loop block.
+// An exit-only consumer can rematerialize it, a loop consumer cannot.
+TEST(Arm64HeavyReadFlagsTest, KeepEarlierVersionAndVisitBothExits) {
+  for (bool second_exit : {false, true}) {
+    Arena arena;
+    x86_64::MachineIR ir(&arena);
+    x86_64::MachineIRBuilder builder(&ir);
+    auto* entry = ir.NewBasicBlock();
+    auto* head = ir.NewBasicBlock();
+    auto* next = ir.NewBasicBlock();
+    auto* exit = ir.NewBasicBlock();
+    ir.AddEdge(entry, head);
+    ir.AddEdge(head, next);
+    ir.AddEdge(head, exit);
+    ir.AddEdge(next, head);
+    builder.StartBasicBlock(entry);
+    builder.Gen<PseudoBranch>(head);
+
+    builder.StartBasicBlock(head);
+    auto raw = ir.AllocVReg(), old = ir.AllocVReg(), tmp = ir.AllocVReg(), out = ir.AllocVReg();
+    auto input = ir.AllocVReg();
+    builder.GenGet(input, 0);
+    builder.Gen<x86_64::MovqRegImm>(raw, 42);
+    builder.Gen<x86_64::CmpqRegImm>(input, 1, x86_64::kMachineRegFLAGS);
+    // This copy reads the earlier definition, before READFLAGS overwrites it.
+    auto* keep = builder.Gen<PseudoCopy>(old, raw, 8);
+    auto* read = builder.Gen<PseudoReadFlags>(
+        PseudoReadFlags::kWithOverflow, raw, x86_64::kMachineRegFLAGS);
+    builder.Gen<PseudoCopy>(tmp, raw, 8);
+    builder.Gen<PseudoCopy>(out, tmp, 8);
+    builder.GenPut(8, old);
+    builder.Gen<PseudoCondBranch>(
+        CodeEmitter::Condition::kCarry, next, exit, x86_64::kMachineRegFLAGS);
+    head->live_out().push_back(out);
+    next->live_in().push_back(out);
+    exit->live_in().push_back(out);
+    constexpr int32_t flags = offsetof(ThreadState, cpu.flags);
+    builder.StartBasicBlock(exit);
+    builder.Gen<x86_64::MovwOpReg>({.base = x86_64::kMachineRegRBP, .disp = flags}, out);
+    builder.Gen<PseudoJump>(kNullGuestAddr);
+    builder.StartBasicBlock(next);
+    if (second_exit) {
+      auto* other = ir.NewBasicBlock();
+      ir.AddEdge(next, other);
+      next->live_out().push_back(out);
+      other->live_in().push_back(out);
+      builder.Gen<x86_64::CmpqRegImm>(x86_64::MachineRegs::kRBX, 2, x86_64::kMachineRegFLAGS);
+      builder.Gen<PseudoCondBranch>(
+          CodeEmitter::Condition::kZero, head, other, x86_64::kMachineRegFLAGS);
+      builder.StartBasicBlock(other);
+      builder.Gen<x86_64::MovwOpReg>({.base = x86_64::kMachineRegRBP, .disp = flags}, out);
+      builder.Gen<PseudoJump>(kNullGuestAddr);
+    } else {
+      builder.Gen<x86_64::MovwOpReg>({.base = x86_64::kMachineRegRBP, .disp = flags}, out);
+      builder.Gen<PseudoBranch>(head);
+    }
+    ASSERT_EQ(x86_64::CheckMachineIR(ir), x86_64::kMachineIRCheckSuccess);
+    x86_64::OptimizeReadFlags(&ir);
+    ASSERT_EQ(x86_64::CheckMachineIR(ir), x86_64::kMachineIRCheckSuccess);
+    const auto& list = head->insn_list();
+    EXPECT_NE(std::find(list.begin(), list.end(), keep), list.end());
+    EXPECT_EQ(std::find(list.begin(), list.end(), read) == list.end(), second_exit);
+    for (auto* bb : ir.bb_list()) {
+      if (!bb->out_edges().empty()) continue;
+      EXPECT_EQ(std::count_if(bb->insn_list().begin(),
+                              bb->insn_list().end(),
+                              [](const MachineInsn* op) {
+                                return op->opcode() == kMachineOpPseudoReadFlags;
+                              }),
+                second_exit ? 1 : 0);
+    }
+  }
+}
 
 // v1 is read at 64 bits by FADD and at 128 bits by the vector ADD inside the
 // inner loop; the outer loop's own registers (x6, x7) compete for the same
