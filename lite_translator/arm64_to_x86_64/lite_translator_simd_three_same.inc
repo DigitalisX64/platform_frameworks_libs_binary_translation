@@ -3052,20 +3052,9 @@
         // size=00 / size=11 are reserved by the decoder; bail safely.
         success_ = false; return;
       }
-      // SSHL / USHL vector form: signed/unsigned variable
-      // shift.  Per-lane shift count is the signed int8 in the low byte of
-      // the corresponding Vm lane.  Per-lane GPR-branched recipe (the scalar
-      // D recipe inlined N times, with element-width-specific zero and
-      // sign-broadcast thresholds).  Quadrants per lane of width W bits:
-      //   sh in [0, W-1]      -> SHL a, sh
-      //   sh >= W             -> 0 (USHL); SAR a, W-1 (SSHL sign broadcast).
-      //   sh in [-(W-1), -1]  -> SHR a, |sh|  (USHL); SAR a, |sh|  (SSHL).
-      //   sh <= -W            -> 0  (USHL);  SAR a, W-1  (SSHL).
-      // Scalar D (kSshl/kUshl scalar) handled separately via
-      // AdvSimdScalarThreeSame.  This cycle adds .8B/.16B (size=00); .4H/.8H
-      // (size=01), .2S/.4S (size=10) and .2D (size=11) are unchanged from
-      // prior cycles.  .1D (Q=0, size=11) is ARM-reserved.  Full SSHL/USHL
-      // × {.8B, .16B, .4H, .8H, .2S, .4S, .2D} matrix now JIT-lowered.
+      // SSHL / USHL use the signed low byte of each Vm lane. Left shifts
+      // by the lane width or more give zero. Oversized right shifts give
+      // zero for USHL and the sign bit broadcast for SSHL.
       case Decoder::AdvSimdThreeSameOpcode::kSshl:
       case Decoder::AdvSimdThreeSameOpcode::kUshl: {
         if (args.size != 0b00 && args.size != 0b01 && args.size != 0b10 &&
@@ -3078,6 +3067,44 @@
         }
         const bool is_signed =
             (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSshl);
+        if (args.size == 0b10 && host_platform::kHasAVX2) {
+          NonRaisingSimdScope non_raising(this);
+          SimdRegister value = AllocTempSimdReg();
+          SimdRegister count = AllocTempSimdReg();
+          SimdRegister left = AllocTempSimdReg();
+          SimdRegister right = AllocTempSimdReg();
+          if (!success()) {
+            return;
+          }
+
+          LoadVReg(count, args.rm);
+          as_.Vpslld(count, count, int8_t{24});
+          as_.Vpsrad(count, count, int8_t{24});
+          if (args.q) {
+            LoadVReg(value, args.rn);
+          } else {
+            // All shifts preserve zero, so zero the upper .2S lanes on load.
+            as_.Vmovq(value, {.base = Assembler::rbp, .disp = vn_off});
+          }
+
+          // Logical variable shifts treat negative counts as oversized
+          // unsigned counts and return zero. At count zero both yield value.
+          as_.Vpxor(right, right, right);
+          as_.Vpsubd(right, right, count);
+          as_.Vpsllvd(left, value, count);
+          if (is_signed) {
+            // VPSRAVD sign-fills on oversized counts. Keep only right shifts.
+            as_.Vpsravd(right, value, right);
+            as_.Vpsrad(count, count, int8_t{31});
+            as_.Vpand(right, right, count);
+          } else {
+            as_.Vpsrlvd(right, value, right);
+          }
+          as_.Vpor(left, left, right);
+          StoreVReg(args.rd, left);
+          return;
+        }
+
         Register a = AllocTempReg();
         Register sh = AllocTempReg();
         if (a == Assembler::no_register || sh == Assembler::no_register) {
@@ -3145,11 +3172,7 @@
             as_.Movq({.base = Assembler::rbp, .disp = vd_lane}, a);
           }
         } else if (args.size == 0b10) {
-          // .2S (Q=0) / .4S (Q=1): 2 or 4 lanes of 32-bit.  Per-lane shift
-          // count is the signed int8 in the LOW byte of the corresponding
-          // Vm S-lane (vm_off + lane*4).  Width-32 thresholds: sh >= 32 ->
-          // zero (USHL) or arith-max (SSHL); -32 < sh < 0 -> SHR/SAR by
-          // |sh|; sh <= -32 -> zero (USHL) or SAR by 31 (SSHL).
+          // .2S / .4S fallback on hosts without AVX2.
           const int num_lanes = args.q ? 4 : 2;
           for (int lane = 0; lane < num_lanes; ++lane) {
             int32_t vn_lane = vn_off + lane * 4;

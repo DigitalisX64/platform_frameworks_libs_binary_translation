@@ -7294,6 +7294,22 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FdivVec2D) {
   EXPECT_EQ(VUpperHi64(&state_, 0), 0xC000000000000000ULL);
 }
 
+// Only the top lane is 0/0. Its x86 default NaN needs Arm's positive sign.
+TEST_F(Arm64HeavyOptimizerFrontendTest, FdivDefaultNaNInTopLane) {
+  for (bool dbl : {false, true}) {
+    const uint32_t code[] = {FdivVec(dbl, /*q=*/true, 0, 1, 2)};
+    const uint64_t lo = dbl ? 0x3ff0000000000000ULL : 0x3f8000003f800000ULL;
+    const uint64_t hi = dbl ? 0 : 0x3f800000ULL;
+    SetV128(&state_, 1, lo, hi);
+    SetV128(&state_, 2, lo, hi);
+    bool ok = false;
+    RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(VLo64(&state_, 0), lo);
+    EXPECT_EQ(VUpperHi64(&state_, 0), dbl ? 0x7ff8000000000000ULL : 0x7fc000003f800000ULL);
+  }
+}
+
 // FADD v0.2s, v1.2s, v2.2s (Q=0): two FP32 lanes, Vd[127:64] zeroed.
 TEST_F(Arm64HeavyOptimizerFrontendTest, FaddVec2S) {
   static const uint32_t code[] = {FaddVec(/*dbl=*/false, /*q=*/false, 0, 1, 2)};
@@ -15582,6 +15598,30 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, XtnVec4H) {
   EXPECT_EQ(VUpperHi64(&state_, 0), 0x0000000000000000ULL);
 }
 
+// The source and destination may alias. Truncation keeps the low bits
+// even across signed boundaries and leaves the cumulative saturation flag alone.
+TEST_F(Arm64HeavyOptimizerFrontendTest, XtnInPlacePreservesQc) {
+  static const uint32_t code[] = {XtnVec(0b01, /*q=*/false, 5, 5),
+                                  XtnVec(0b01, /*q=*/true, 6, 6),
+                                  XtnVec(0b00, /*q=*/true, 7, 7)};
+  for (uint32_t qc : {0u, 1u << 27}) {
+    state_.cpu.emulated_fpsr = qc;
+    SetV128(&state_, 5, 0xaaaa800055557fffULL, 0x80000000deadffffULL);
+    SetV128(&state_, 6, 0xaaaa800055557fffULL, 0x80000000deadffffULL);
+    SetV128(&state_, 7, 0x12ff3480567f7800ULL, 0x9a11bc22de33f044ULL);
+    bool ok = false;
+    RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(VLo64(&state_, 5), 0x0000ffff80007fffULL);
+    EXPECT_EQ(VUpperHi64(&state_, 5), 0u);
+    EXPECT_EQ(VLo64(&state_, 6), 0xaaaa800055557fffULL);
+    EXPECT_EQ(VUpperHi64(&state_, 6), 0x0000ffff80007fffULL);
+    EXPECT_EQ(VLo64(&state_, 7), 0x12ff3480567f7800ULL);
+    EXPECT_EQ(VUpperHi64(&state_, 7), 0x11223344ff807f00ULL);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, qc);
+  }
+}
+
 // XTN v0.2s, v1.2d (size=10, Q=0): PSHUFD gathers the low dword of each qword.
 TEST_F(Arm64HeavyOptimizerFrontendTest, XtnVec2S) {
   static const uint32_t code[] = {XtnVec(0b10, /*q=*/false, 0, 1)};
@@ -18145,6 +18185,55 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SqdmulhIdx4SLane3) {
   ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
   EXPECT_EQ(VLo64(&state_, 0), 0xC00000007FFFFFFFULL);
   EXPECT_EQ(VUpperHi64(&state_, 0), 0x80000001FFFFFFFFULL);
+}
+
+// Check every signed low-byte count with garbage above it. Aliasing the
+// destination with the count vector also exercises read-before-write.
+TEST_F(Arm64HeavyOptimizerFrontendTest, VariableShiftAllCounts) {
+  if (!host_platform::kHasAVX2) GTEST_SKIP();
+  for (unsigned bits : {16u, 32u, 64u}) {
+    const unsigned size = bits == 16 ? 1 : bits == 32 ? 2 : 3;
+    const uint64_t mask = ~uint64_t{0} >> (64 - bits);
+    for (bool arithmetic : {false, true}) {
+      // {U,S}SHL V2,V1,V2 (Q=1).
+      const uint32_t code = (arithmetic ? 0x4e224422u : 0x6e224422u) | (size << 22);
+      const GuestAddr pc = ToGuestAddr(&code);
+      MachineCode mc;
+      auto [stop, ok, n] =
+          HeavyOptimizeRegion(pc, &mc, HeavyOptimizeParams{.max_number_of_instructions = 1});
+      ASSERT_TRUE(ok);
+      ASSERT_EQ(n, 1u);
+      ASSERT_EQ(stop, pc + 4);
+      TranslationCache::GetInstance()->InvalidateGuestRange(pc, pc + 8);
+      ScopedExecRegion exec(&mc);
+      for (unsigned count = 0; count < 256; ++count) {
+        __uint128_t data = 0, shifts = 0, expected = 0;
+        for (unsigned lane = 0; lane < 128 / bits; ++lane) {
+          const unsigned byte = (count + lane * 73) & 255;
+          const int shift = byte < 128 ? int(byte) : int(byte) - 256;
+          const uint64_t sign = uint64_t{1} << (bits - 1);
+          const uint64_t value = (0x17a480006203a5f1ULL & (sign - 1)) | ((lane & 1) ? sign : 0);
+          uint64_t result;
+          if (shift >= 0) {
+            result = unsigned(shift) >= bits ? 0 : (value << shift) & mask;
+          } else {
+            const uint64_t fill = arithmetic && (value & sign) ? mask : 0;
+            result = unsigned(-shift) >= bits ? fill : (((value ^ fill) >> -shift) ^ fill);
+          }
+          data |= __uint128_t{value} << (bits * lane);
+          shifts |= __uint128_t{(mask & ~uint64_t{255}) | byte} << (bits * lane);
+          expected |= __uint128_t{result} << (bits * lane);
+        }
+        SetV128(&state_, 1, uint64_t(data), uint64_t(data >> 64));
+        SetV128(&state_, 2, uint64_t(shifts), uint64_t(shifts >> 64));
+        state_.cpu.insn_addr = pc;
+        TestingRunGeneratedCode(&state_, exec.get(), stop);
+        ASSERT_EQ(VLo64(&state_, 2), uint64_t(expected)) << bits << " bits, count " << count;
+        ASSERT_EQ(VUpperHi64(&state_, 2), uint64_t(expected >> 64))
+            << bits << " bits, count " << count;
+      }
+    }
+  }
 }
 
 // ushl/sshl .8h: per-halfword counts 1, -1, 16, -16, 127, 4 (high byte

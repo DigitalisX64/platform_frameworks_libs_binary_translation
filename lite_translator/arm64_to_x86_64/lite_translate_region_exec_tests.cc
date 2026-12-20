@@ -22041,6 +22041,40 @@ TEST_F(Arm64LiteTranslateRegionTest, ShlVec2S4SEncodingsMatchLlvmMc) {
   EXPECT_EQ(UshlVec4S(0, 1, 2), 0x6ea24420u);
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, ShlVec2S4SAllShiftBytesJit) {
+  // Alias Vd with each source on the .2S forms. The high lanes start nonzero.
+  static constexpr uint32_t code[] = {
+      SshlVec4S(0, 1, 2), UshlVec4S(3, 1, 2), SshlVec2S(1, 1, 2), UshlVec2S(2, 4, 2)};
+  constexpr uint32_t values[] = {0x80000003u, 0x76543211u, 0x7fffffffu, 0xfedcba99u};
+  for (int base = 0; base < 256; ++base) {
+    uint32_t counts[4];
+    for (int lane = 0; lane < 4; ++lane) {
+      counts[lane] = 0xa5b6c700u | static_cast<uint8_t>(base + 67 * lane);
+    }
+    state_.cpu.v[1] = state_.cpu.v[4] = std::bit_cast<__uint128_t>(values);
+    state_.cpu.v[2] = std::bit_cast<__uint128_t>(counts);
+    ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+
+    for (int lane = 0; lane < 4; ++lane) {
+      const int shift = static_cast<int8_t>(counts[lane]);
+      SCOPED_TRACE(::testing::Message() << "lane " << lane << " shift " << shift);
+      const uint32_t value = values[lane];
+      uint32_t ushl;
+      uint32_t sshl;
+      if (shift >= 0) {
+        ushl = sshl = shift >= 32 ? 0u : value << shift;
+      } else {
+        ushl = shift <= -32 ? 0u : value >> -shift;
+        sshl = static_cast<uint32_t>(std::bit_cast<int32_t>(value) >> (shift <= -32 ? 31 : -shift));
+      }
+      EXPECT_EQ(static_cast<uint32_t>(state_.cpu.v[0] >> (32 * lane)), sshl);
+      EXPECT_EQ(static_cast<uint32_t>(state_.cpu.v[3] >> (32 * lane)), ushl);
+      EXPECT_EQ(static_cast<uint32_t>(state_.cpu.v[1] >> (32 * lane)), lane < 2 ? sshl : 0u);
+      EXPECT_EQ(static_cast<uint32_t>(state_.cpu.v[2] >> (32 * lane)), lane < 2 ? ushl : 0u);
+    }
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, UshlVec2SLeftBothLanesJit) {
   // Lane 0: 0x1 << 4 = 0x10; Lane 1: 0x2 << 8 = 0x200.
   state_.cpu.v[1] = (static_cast<__uint128_t>(uint32_t{0x2u}) << 32) |

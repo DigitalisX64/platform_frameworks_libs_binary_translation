@@ -726,6 +726,11 @@ class HeavyOptimizerFrontend {
   // fresh register holding (base & 0x00FF'FFFF'FFFF'FFFF). Mirrors
   // lite_translator.h::ApplyTbi (movq; shlq 8; shrq 8).
   [[nodiscard]] Register ApplyTbi(Register base) {
+    // Clear the top byte after the full address computation. BMI2's BZHI
+    // keeps the low 56 bits without two dependent shifts or a writable copy.
+    if (host_platform::kHasBMI2) {
+      return std::get<0>(Gen<x86_64::BzhiqRegRegReg>(base, GetImm(56)));
+    }
     Register tbi = Copy(base);
     tbi = std::get<0>(Gen<x86_64::ShlqRegImm, kNoSSA>(tbi, int8_t{8}));
     tbi = std::get<0>(Gen<x86_64::ShrqRegImm, kNoSSA>(tbi, int8_t{8}));

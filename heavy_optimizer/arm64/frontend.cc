@@ -519,7 +519,6 @@ void HeavyOptimizerFrontend::BranchCond(Decoder::Condition cond, int32_t offset)
 // region to the B.cond itself (AddFusedCondBranchEntries).
 std::optional<HeavyOptimizerFrontend::NZCVStoreTail> HeavyOptimizerFrontend::TakeNZCVStoreTail(
     Decoder::Condition cond) {
-  using HostCond = x86_64::Assembler::Condition;
   auto& insns = builder_.bb()->insn_list();
   auto it = insns.end();
   auto previous = [&]() -> const MachineInsn* {
@@ -561,8 +560,6 @@ std::optional<HeavyOptimizerFrontend::NZCVStoreTail> HeavyOptimizerFrontend::Tak
       x86_64::AsMachineInsnX86_64(insn)->imm() != kFlagsNZCVMask) {
     return std::nullopt;
   }
-  auto and_it = it;
-
   const MachineInsn* read = previous();
   if (read == nullptr || read->opcode() != kMachineOpPseudoReadFlags ||
       read->RegAt(0) != raw || !static_cast<const PseudoReadFlags*>(read)->with_overflow()) {
@@ -7302,8 +7299,7 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
   // behaviour (zero for the logical forms, sign-fill for VPSRAVD, which
   // saturates the count to 31) matches ARM exactly. 64-bit lanes use
   // VPSLLVQ/VPSRLVQ, with two SSE tricks where AVX2 has no instruction:
-  //   * sign-extending the low byte of a qword lane has no PSRAQ-by-imm, so
-  //     sext8(b) = (b & 0xFF) ^ 0x80 - 0x80 per lane;
+  //   * pack the low dwords before sign-extending their low bytes to qwords;
   //   * SSHL's arithmetic right shift has no VPSRAVQ below AVX-512, so
   //     sar(v, s) = ((v ^ m) >>logical s) ^ m with m = (v < 0 ? ~0 : 0) from
   //     PCMPGTQ -- for s >= 64 the logical shift gives 0 and the XOR restores
@@ -7336,9 +7332,6 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
     // Per-dword variable shift of xa by the signed counts in xsh (already
     // sign-extended to dwords).
     auto shift_dwords = [&](FpRegister xv, FpRegister xcount) {
-      FpRegister xisneg = AllocZeroedSimdReg();
-      builder_.Gen<x86_64::PcmpgtdXRegXReg>(xisneg.machine_reg(), xcount.machine_reg());
-
       FpRegister xleft = AllocTempSimdReg();
       builder_.Gen<x86_64::VpsllvdXRegXRegXReg>(
           xleft.machine_reg(), xv.machine_reg(), xcount.machine_reg());
@@ -7354,12 +7347,17 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
             xright.machine_reg(), xv.machine_reg(), xs.machine_reg());
       }
 
-      FpRegister xres = AllocTempSimdReg();
-      builder_.Gen<x86_64::MovdqaXRegXReg>(xres.machine_reg(), xisneg.machine_reg());
-      builder_.Gen<x86_64::PandXRegXReg>(xres.machine_reg(), xright.machine_reg());
-      builder_.Gen<x86_64::PandnXRegXReg>(xisneg.machine_reg(), xleft.machine_reg());
-      builder_.Gen<x86_64::PorXRegXReg>(xres.machine_reg(), xisneg.machine_reg());
-      return xres;
+      // A negative count is out of range for a logical shift, so the
+      // inactive direction already contributes zero. For count zero both
+      // directions return the input and OR is idempotent. Only arithmetic
+      // right shift needs a mask, since an oversized count broadcasts sign.
+      if (is_signed) {
+        FpRegister neg = AllocZeroedSimdReg();
+        builder_.Gen<x86_64::PcmpgtdXRegXReg>(neg.machine_reg(), xcount.machine_reg());
+        builder_.Gen<x86_64::PandXRegXReg>(xright.machine_reg(), neg.machine_reg());
+      }
+      builder_.Gen<x86_64::PorXRegXReg>(xleft.machine_reg(), xright.machine_reg());
+      return xleft;
     };
 
     if (args.size == 0b10) {
@@ -7402,22 +7400,12 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
       return;
     }
 
-    // 64-bit lanes. shift = sext8(lane & 0xFF) = ((lane & 0xFF) ^ 0x80) - 0x80.
-    Register gp80 = std::get<0>(Gen<x86_64::MovqRegImm>(int64_t{0x80}));
-    FpRegister x80 = AllocTempSimdReg();
-    builder_.Gen<x86_64::MovqXRegReg>(x80.machine_reg(), gp80);
-    builder_.Gen<x86_64::PunpcklqdqXRegXReg>(x80.machine_reg(), x80.machine_reg());
-    Register gpff = std::get<0>(Gen<x86_64::MovqRegImm>(int64_t{0xFF}));
-    FpRegister xff = AllocTempSimdReg();
-    builder_.Gen<x86_64::MovqXRegReg>(xff.machine_reg(), gpff);
-    builder_.Gen<x86_64::PunpcklqdqXRegXReg>(xff.machine_reg(), xff.machine_reg());
-
-    builder_.Gen<x86_64::PandXRegXReg>(xsh.machine_reg(), xff.machine_reg());
-    builder_.Gen<x86_64::PxorXRegXReg>(xsh.machine_reg(), x80.machine_reg());
-    builder_.Gen<x86_64::PsubqXRegXReg>(xsh.machine_reg(), x80.machine_reg());
-
-    FpRegister xisneg = AllocZeroedSimdReg();
-    builder_.Gen<x86_64::PcmpgtqXRegXReg>(xisneg.machine_reg(), xsh.machine_reg());
+    // Select dwords 0 and 2, then sign-extend just the count byte.
+    builder_.Gen<x86_64::PshufdXRegXRegImm>(
+        xsh.machine_reg(), xsh.machine_reg(), static_cast<int8_t>(0x88));
+    builder_.Gen<x86_64::PslldXRegImm>(xsh.machine_reg(), int8_t{24});
+    builder_.Gen<x86_64::PsradXRegImm>(xsh.machine_reg(), int8_t{24});
+    builder_.Gen<x86_64::PmovsxdqXRegXReg>(xsh.machine_reg(), xsh.machine_reg());
 
     FpRegister xleft = AllocTempSimdReg();
     builder_.Gen<x86_64::VpsllvqXRegXRegXReg>(
@@ -7437,18 +7425,18 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
       builder_.Gen<x86_64::VpsrlvqXRegXRegXReg>(
           xshifted.machine_reg(), xright.machine_reg(), xs.machine_reg());
       builder_.Gen<x86_64::PxorXRegXReg>(xshifted.machine_reg(), xm.machine_reg());
+      // Sign restoration also fills inactive lanes. Retain negative counts only.
+      FpRegister neg = AllocZeroedSimdReg();
+      builder_.Gen<x86_64::PcmpgtqXRegXReg>(neg.machine_reg(), xsh.machine_reg());
+      builder_.Gen<x86_64::PandXRegXReg>(xshifted.machine_reg(), neg.machine_reg());
       xright = xshifted;
     } else {
       builder_.Gen<x86_64::VpsrlvqXRegXRegXReg>(
           xright.machine_reg(), xa.machine_reg(), xs.machine_reg());
     }
 
-    FpRegister xres = AllocTempSimdReg();
-    builder_.Gen<x86_64::MovdqaXRegXReg>(xres.machine_reg(), xisneg.machine_reg());
-    builder_.Gen<x86_64::PandXRegXReg>(xres.machine_reg(), xright.machine_reg());
-    builder_.Gen<x86_64::PandnXRegXReg>(xisneg.machine_reg(), xleft.machine_reg());
-    builder_.Gen<x86_64::PorXRegXReg>(xres.machine_reg(), xisneg.machine_reg());
-    SetVRegFull(args.rd, xres, /*q=*/true);
+    builder_.Gen<x86_64::PorXRegXReg>(xleft.machine_reg(), xright.machine_reg());
+    SetVRegFull(args.rd, xleft, /*q=*/true);
     return;
   }
 
@@ -10232,29 +10220,30 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
       return;
     }
 
-    // XTN/XTN2 Vd.<Tb>, Vn.<Ta> — truncating narrow: keep the low half of each
-    // element. size=00 (8H->8B) / size=01 (4S->4H): mask off the high half of
-    // every lane, then PACKUSWB/PACKUSDW into the low 64 (the mask guarantees
-    // all values sit in the unsigned pack's non-saturating range, so the pack
-    // is a pure truncation). size=10 (.2D->.2S): PSHUFD gathers dwords {0,2}
-    // into the low 64. Q=0 zero-extends the upper 64; Q=1 (XTN2) merges into
-    // Vd's high 64. size=11 is reserved and bails. Mirrors lite kXtn.
+    // XTN/XTN2 discard the upper half of each lane without affecting FPSR.QC.
+    // SetVRegNarrow consumes only the low 64 bits of the shuffle result.
     case Decoder::AdvSimdTwoRegMiscOpcode::kXtn: {
       FpRegister xn = AllocTempSimdReg();
       builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
       if (args.size == 0b00 || args.size == 0b01) {
-        FpRegister xz = AllocZeroedSimdReg();
-        FpRegister xm = AllocTempSimdReg();
-        Register mlo = std::get<0>(Gen<x86_64::MovqRegImm>(
-            args.size == 0b00 ? int64_t{0x00FF00FF00FF00FFLL}
-                              : int64_t{0x0000FFFF0000FFFFLL}));
-        builder_.Gen<x86_64::MovqXRegReg>(xm.machine_reg(), mlo);
-        builder_.Gen<x86_64::PunpcklqdqXRegXReg>(xm.machine_reg(), xm.machine_reg());
-        builder_.Gen<x86_64::PandXRegXReg>(xn.machine_reg(), xm.machine_reg());
-        if (args.size == 0b00) {
-          builder_.Gen<x86_64::PackuswbXRegXReg>(xn.machine_reg(), xz.machine_reg());
+        if (host_platform::kHasSSSE3) {
+          // Gather bytes {0,2,...,14} or halfwords {0,2,4,6} directly.
+          Register indices = std::get<0>(Gen<x86_64::MovqRegImm>(
+              args.size == 0b00 ? int64_t{0x0e0c0a0806040200LL} : int64_t{0x0d0c090805040100LL}));
+          FpRegister mask = AllocTempSimdReg();
+          builder_.Gen<x86_64::MovqXRegReg>(mask.machine_reg(), indices);
+          builder_.Gen<x86_64::PshufbXRegXReg>(xn.machine_reg(), mask.machine_reg());
         } else {
-          builder_.Gen<x86_64::PackusdwXRegXReg>(xn.machine_reg(), xz.machine_reg());
+          // SSE2: sign-extend the low half so signed packing cannot saturate.
+          if (args.size == 0b00) {
+            builder_.Gen<x86_64::PsllwXRegImm>(xn.machine_reg(), int8_t{8});
+            builder_.Gen<x86_64::PsrawXRegImm>(xn.machine_reg(), int8_t{8});
+            builder_.Gen<x86_64::PacksswbXRegXReg>(xn.machine_reg(), xn.machine_reg());
+          } else {
+            builder_.Gen<x86_64::PslldXRegImm>(xn.machine_reg(), int8_t{16});
+            builder_.Gen<x86_64::PsradXRegImm>(xn.machine_reg(), int8_t{16});
+            builder_.Gen<x86_64::PackssdwXRegXReg>(xn.machine_reg(), xn.machine_reg());
+          }
         }
       } else if (args.size == 0b10) {
         builder_.Gen<x86_64::PshufdXRegXRegImm>(xn.machine_reg(), xn.machine_reg(),
@@ -16228,16 +16217,16 @@ Register HeavyOptimizerFrontend::EmitShiftImm(Register src,
 // because RemoveLocalGuestContextAccesses keys dead-store elimination on the
 // store displacement alone (not its width): a later MOVSD to the same v[reg]
 // offset would otherwise erase a preceding 16-byte zero-store and leave the
-// upper 8 bytes stale. We merge `value`'s lane 0 into a zeroed XMM (MOVSS/
-// MOVSD reg-reg preserve the dest's upper lanes), then store it once.
+// upper 8 bytes stale. MOVQ clears the high half on a D write. For S, MOVSS
+// preserves the destination's upper lanes and still needs a zeroed XMM.
 void HeavyOptimizerFrontend::SetVRegScalar(uint8_t reg, FpRegister value, bool is_double) {
   if (!success()) {
     return;
   }
   const int32_t off = GetVRegOffset(reg);
-  FpRegister merged = AllocZeroedSimdReg();
+  FpRegister merged = is_double ? AllocTempSimdReg() : AllocZeroedSimdReg();
   if (is_double) {
-    builder_.Gen<x86_64::MovsdXRegXReg>(merged.machine_reg(), value.machine_reg());
+    builder_.Gen<x86_64::MovqXRegXReg>(merged.machine_reg(), value.machine_reg());
   } else {
     builder_.Gen<x86_64::MovssXRegXReg>(merged.machine_reg(), value.machine_reg());
   }
@@ -16247,13 +16236,13 @@ void HeavyOptimizerFrontend::SetVRegScalar(uint8_t reg, FpRegister value, bool i
 
 // Write a scalar value held in a GP register (low 4 bytes for S, low 8 for D)
 // to guest V[reg], zeroing the upper bytes. Same single-MOVDQA-store rationale
-// as SetVRegScalar: move the GP value into lane 0 of a zeroed XMM, store once.
+// as SetVRegScalar: both GP-to-XMM moves zero all bits above lane 0.
 void HeavyOptimizerFrontend::SetVRegScalarFromGp(uint8_t reg, Register value, bool is_double) {
   if (!success()) {
     return;
   }
   const int32_t off = GetVRegOffset(reg);
-  FpRegister merged = AllocZeroedSimdReg();
+  FpRegister merged = AllocTempSimdReg();
   if (is_double) {
     // MOVQ xmm, r64 zero-extends into the XMM (upper 64 cleared).
     builder_.Gen<x86_64::MovqXRegReg>(merged.machine_reg(), value);
@@ -16268,9 +16257,8 @@ void HeavyOptimizerFrontend::SetVRegScalarFromGp(uint8_t reg, Register value, bo
 // Write a full or D-form vector result to guest V[reg]. For the Q-form
 // (q == true) all 128 bits of `value` are committed. For the D-form
 // (q == false) the upper 64 bits MUST be zeroed (ARM64 writes of a 64-bit
-// vector clear the rest of the register), so the low 64 bits of `value` are
-// merged (MOVSD reg-reg, which copies the low 8 bytes and preserves the
-// destination's upper lanes) into a PXOR-zeroed XMM before the store. Both
+// vector clear the rest of the register). MOVQ copies the low 64 bits and
+// clears the upper half in one instruction, without a zero temporary. Both
 // paths use ONE 16-byte MOVDQA store at the v[reg] displacement, matching the
 // single-store discipline of SetVRegScalar so RemoveLocalGuestContextAccesses
 // forwards and dead-store-eliminates correctly (it keys on the store
@@ -16284,16 +16272,13 @@ void HeavyOptimizerFrontend::SetVRegFull(uint8_t reg, FpRegister value, bool q) 
     builder_.GenSetSimd<16>(off, value.machine_reg());
     return;
   }
-  FpRegister merged = AllocZeroedSimdReg();
-  builder_.Gen<x86_64::MovsdXRegXReg>(merged.machine_reg(), value.machine_reg());
+  FpRegister merged = AllocTempSimdReg();
+  builder_.Gen<x86_64::MovqXRegXReg>(merged.machine_reg(), value.machine_reg());
   builder_.GenSetSimd<16>(off, merged.machine_reg());
 }
 
-// Commit a narrowing-op result: the narrowed lanes occupy the low 64 bits of
-// `narrowed`. Q=0 stores them to Vd.low with the upper 64 zeroed; Q=1 (the
-// "2" form) shifts them into Vd.high (PSLLDQ by 8) while preserving Vd's
-// existing low 64 (masked via MOVSD into a zeroed reg, then POR). Mirrors the
-// Q=0/Q2 store discipline of lite_translator.h's XTN/SQXTN family.
+// Q=0 clears Vd.high. Q=1 joins the old Vd.low and the narrowed result
+// with one PUNPCKLQDQ, ignoring both inputs' upper halves.
 void HeavyOptimizerFrontend::SetVRegNarrow(uint8_t rd, FpRegister narrowed, bool q) {
   if (!success()) {
     return;
@@ -16302,14 +16287,10 @@ void HeavyOptimizerFrontend::SetVRegNarrow(uint8_t rd, FpRegister narrowed, bool
     SetVRegFull(rd, narrowed, /*q=*/false);
     return;
   }
-  const int32_t vd_off = GetVRegOffset(rd);
-  builder_.Gen<x86_64::PslldqXRegImm>(narrowed.machine_reg(), int8_t{8});
   FpRegister xd = AllocTempSimdReg();
-  FpRegister xd_low = AllocZeroedSimdReg();
-  builder_.GenGetSimd<16>(xd.machine_reg(), vd_off);
-  builder_.Gen<x86_64::MovsdXRegXReg>(xd_low.machine_reg(), xd.machine_reg());
-  builder_.Gen<x86_64::PorXRegXReg>(narrowed.machine_reg(), xd_low.machine_reg());
-  SetVRegFull(rd, narrowed, /*q=*/true);
+  builder_.GenGetSimd<16>(xd.machine_reg(), GetVRegOffset(rd));
+  builder_.Gen<x86_64::PunpcklqdqXRegXReg>(xd.machine_reg(), narrowed.machine_reg());
+  SetVRegFull(rd, xd, /*q=*/true);
 }
 
 // AdvSIMDExpandImm (ARM ARM): the 128-bit MOVI/MVNI/FMOV(vector) immediate as
@@ -16362,12 +16343,14 @@ __uint128_t HeavyOptimizerFrontend::ExpandSimdModifiedImmJit(uint8_t op, uint8_t
 }
 
 Register HeavyOptimizerFrontend::TestNaNMask(SimdReg nan_mask, int bytes) {
+  if (bytes == 16) {
+    // CMPUNORD produces all ones or zero per lane. A double contributes
+    // two identical sign bits, so MOVMSKPS tests either shape in one move.
+    Register bits = std::get<0>(Gen<x86_64::MovmskpsRegXReg>(nan_mask.machine_reg()));
+    return std::get<0>(Gen<x86_64::TestlRegReg>(bits, bits));
+  }
   Register low = std::get<0>(Gen<x86_64::MovqRegXReg>(nan_mask.machine_reg()));
   if (bytes == 4) return std::get<0>(Gen<x86_64::TestlRegReg>(low, low));
-  if (bytes == 16) {
-    Register high = std::get<0>(Gen<x86_64::PextrqRegXRegImm>(nan_mask.machine_reg(), int8_t{1}));
-    Gen<x86_64::OrqRegReg>(low, high);
-  }
   return std::get<0>(Gen<x86_64::TestqRegReg>(low, low));
 }
 
