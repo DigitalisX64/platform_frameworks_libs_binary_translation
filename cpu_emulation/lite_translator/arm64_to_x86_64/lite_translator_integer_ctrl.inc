@@ -538,8 +538,14 @@
 
   Register Load(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
                 Register base, int32_t offset) {
-    // apply TBI mask before using base as memory operand.
-    base = ApplyTbi(base);
+    return LoadWithUntaggedBase(size, is_signed, is_64bit_target, ApplyTbi(base), offset);
+  }
+
+  Register LoadWithUntaggedBase(Decoder::LoadStoreSize size,
+                                bool is_signed,
+                                bool is_64bit_target,
+                                Register base,
+                                int32_t offset) {
     AssemblerBase::Label* recovery_label = as_.MakeLabel();
     as_.SetRecoveryPoint(recovery_label);
 
@@ -587,8 +593,13 @@
   }
 
   void Store(Decoder::LoadStoreSize size, Register base, int32_t offset, Register data) {
-    // apply TBI mask before using base as memory operand.
-    base = ApplyTbi(base);
+    StoreWithUntaggedBase(size, ApplyTbi(base), offset, data);
+  }
+
+  void StoreWithUntaggedBase(Decoder::LoadStoreSize size,
+                             Register base,
+                             int32_t offset,
+                             Register data) {
     AssemblerBase::Label* recovery_label = as_.MakeLabel();
     as_.SetRecoveryPoint(recovery_label);
 
@@ -614,6 +625,7 @@
 
   Register AddImm(Register base, int32_t offset) {
     Register result = AllocTempReg();
+    if (!success()) return result;
     as_.Leaq(result, {.base = base, .disp = offset});
     TrackAddress(result, base, offset);
     return result;
@@ -633,10 +645,13 @@
     // Fix: load both halves into temps first, then commit both via SetReg.
     // LDPSW sign-extends each 32-bit element into its 64-bit target register.
     bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
-    Register val1 = Load(size, is_signed, is_64bit_target, base, 0);
+    // Both accesses use the same effective base. Keep the tagged register
+    // intact for writeback and use a separate recovery point for each load.
+    Register addr = ApplyTbi(base);
     if (!success()) return;
-    Register val2 = Load(size, is_signed, is_64bit_target, base,
-                         static_cast<int32_t>(scale));
+    Register val1 = LoadWithUntaggedBase(size, is_signed, is_64bit_target, addr, 0);
+    if (!success()) return;
+    Register val2 = LoadWithUntaggedBase(size, is_signed, is_64bit_target, addr, scale);
     if (!success()) return;
     if (rt1 != 31) SetReg(rt1, val1);
     if (rt2 != 31) SetReg(rt2, val2);
@@ -645,9 +660,12 @@
   void StorePair(Decoder::LoadStoreSize size, Register base, int32_t offset,
                  Register data1, Register data2, uint8_t scale) {
     UNUSED(offset);  // Already applied by caller in semantics_player.
-    Store(size, base, 0, data1);
+    // The tagged base can also be either of the values being stored.
+    Register addr = ApplyTbi(base);
     if (!success()) return;
-    Store(size, base, static_cast<int32_t>(scale), data2);
+    StoreWithUntaggedBase(size, addr, 0, data1);
+    if (!success()) return;
+    StoreWithUntaggedBase(size, addr, scale, data2);
   }
 
   // Apply the correct 32->64 extension to the offset
@@ -1081,41 +1099,56 @@
       case Decoder::DataProc2SrcOpcode::kLsrv:
       case Decoder::DataProc2SrcOpcode::kAsrv:
       case Decoder::DataProc2SrcOpcode::kRorv: {
-        // save/restore rcx (now in allocator pool)
-        // All variable-shift instructions use CL for the shift amount.
-        as_.Subq(Assembler::rsp, 8);
-        as_.Movq({.base = Assembler::rsp}, Assembler::rcx);  // save rcx
-        // If src1 is rcx, copy it to res BEFORE overwriting rcx with shift amount.
-        if (src1 == Assembler::rcx) {
-          if (is_64bit) { as_.Movq(res, src1); } else { as_.Movl(res, src1); }
-          as_.Movq(Assembler::rcx, src2);
+        if (!success()) return res;
+        // The shift count goes in CL. RAX is outside the allocator pool,
+        // so it can preserve a mapped RCX without a store/load pair. Copy
+        // the value first in case it is itself mapped to RCX.
+        Register dst = res == as_.rcx ? as_.rax : res;
+        if (is_64bit) {
+          as_.Movq(dst, src1);
         } else {
-          as_.Movq(Assembler::rcx, src2);
-          if (is_64bit) { as_.Movq(res, src1); } else { as_.Movl(res, src1); }
+          // Also zero-extend on a zero (mod 32) shift count.
+          as_.Movl(dst, src1);
+        }
+        if (src2 != as_.rcx) {
+          if (res != as_.rcx) as_.Movq(as_.rax, as_.rcx);
+          as_.Movl(as_.rcx, src2);
         }
         if (is_64bit) {
           switch (opcode) {
-            case Decoder::DataProc2SrcOpcode::kLslv: as_.ShlqByCl(res); break;
-            case Decoder::DataProc2SrcOpcode::kLsrv: as_.ShrqByCl(res); break;
-            case Decoder::DataProc2SrcOpcode::kAsrv: as_.SarqByCl(res); break;
-            case Decoder::DataProc2SrcOpcode::kRorv: as_.RorqByCl(res); break;
+            case Decoder::DataProc2SrcOpcode::kLslv:
+              as_.ShlqByCl(dst);
+              break;
+            case Decoder::DataProc2SrcOpcode::kLsrv:
+              as_.ShrqByCl(dst);
+              break;
+            case Decoder::DataProc2SrcOpcode::kAsrv:
+              as_.SarqByCl(dst);
+              break;
+            case Decoder::DataProc2SrcOpcode::kRorv:
+              as_.RorqByCl(dst);
+              break;
             default: break;
           }
         } else {
           switch (opcode) {
-            case Decoder::DataProc2SrcOpcode::kLslv: as_.ShllByCl(res); break;
-            case Decoder::DataProc2SrcOpcode::kLsrv: as_.ShrlByCl(res); break;
-            case Decoder::DataProc2SrcOpcode::kAsrv: as_.SarlByCl(res); break;
-            case Decoder::DataProc2SrcOpcode::kRorv: as_.RorlByCl(res); break;
+            case Decoder::DataProc2SrcOpcode::kLslv:
+              as_.ShllByCl(dst);
+              break;
+            case Decoder::DataProc2SrcOpcode::kLsrv:
+              as_.ShrlByCl(dst);
+              break;
+            case Decoder::DataProc2SrcOpcode::kAsrv:
+              as_.SarlByCl(dst);
+              break;
+            case Decoder::DataProc2SrcOpcode::kRorv:
+              as_.RorlByCl(dst);
+              break;
             default: break;
           }
         }
-        // restore rcx after shift
-        if (res == Assembler::rcx) {
-          as_.Addq(Assembler::rsp, 8);  // discard saved rcx (result is in rcx)
-        } else {
-          as_.Movq(Assembler::rcx, {.base = Assembler::rsp});
-          as_.Addq(Assembler::rsp, 8);  // restore rcx
+        if (src2 != as_.rcx || res == as_.rcx) {
+          as_.Movq(as_.rcx, as_.rax);
         }
         break;
       }

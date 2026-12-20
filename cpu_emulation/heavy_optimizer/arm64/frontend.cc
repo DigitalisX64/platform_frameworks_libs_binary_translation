@@ -2849,11 +2849,19 @@ std::optional<MaskedAccess> MatchMaskedAccess(MachineBasicBlock* bb) {
   switch (access->opcode()) {
     case kMachineOpMovqRegMemBaseDisp:
     case kMachineOpMovlRegMemBaseDisp:
+    case kMachineOpMovsxblRegMemBaseDisp:
+    case kMachineOpMovsxbqRegMemBaseDisp:
     case kMachineOpMovsxlqRegMemBaseDisp:
+    case kMachineOpMovsxwlRegMemBaseDisp:
+    case kMachineOpMovsxwqRegMemBaseDisp:
+    case kMachineOpMovzxblRegMemBaseDisp:
+    case kMachineOpMovzxwlRegMemBaseDisp:
       operand = 1;
       break;
     case kMachineOpMovqMemBaseDispReg:
     case kMachineOpMovlMemBaseDispReg:
+    case kMachineOpMovwMemBaseDispReg:
+    case kMachineOpMovbMemBaseDispReg:
       operand = 0;
       break;
     default:
@@ -2861,12 +2869,28 @@ std::optional<MaskedAccess> MatchMaskedAccess(MachineBasicBlock* bb) {
   }
   const auto* mask = *--it;
   const auto* limit = *--it;
-  if (mask->opcode() != kMachineOpBzhiqRegRegReg || mask->RegAt(0) != access->RegAt(operand) ||
-      limit->opcode() != kMachineOpMovqRegImm || limit->RegAt(0) != mask->RegAt(2) ||
-      x86_64::AsMachineInsnX86_64(limit)->imm() != 56) {
+  // ApplyTbi emits BZHI on BMI2 hosts and a 64-bit copy followed by a
+  // pair of destructive shifts on older hosts. Never share a guest vreg
+  // that the shifts themselves may have overwritten.
+  if (mask->opcode() == kMachineOpBzhiqRegRegReg) {
+    if (mask->RegAt(0) != access->RegAt(operand) || limit->opcode() != kMachineOpMovqRegImm ||
+        limit->RegAt(0) != mask->RegAt(2) || x86_64::AsMachineInsnX86_64(limit)->imm() != 56) {
+      return std::nullopt;
+    }
+    return MaskedAccess{it, mask->RegAt(1), access, operand};
+  }
+  if (mask->opcode() != kMachineOpShrqRegImm || limit->opcode() != kMachineOpShlqRegImm ||
+      it == insns.begin() || mask->RegAt(0) != access->RegAt(operand) ||
+      limit->RegAt(0) != mask->RegAt(0) || x86_64::AsMachineInsnX86_64(limit)->imm() != 8 ||
+      x86_64::AsMachineInsnX86_64(mask)->imm() != 8) {
     return std::nullopt;
   }
-  return MaskedAccess{it, mask->RegAt(1), access, operand};
+  const auto* copy = *--it;
+  if (copy->opcode() != kMachineOpCopy || copy->RegAt(0) != mask->RegAt(0) ||
+      copy->RegAt(0) == copy->RegAt(1) || copy->RegKindAt(0).RegClass() != &x86_64::kGeneralReg64) {
+    return std::nullopt;
+  }
+  return MaskedAccess{it, copy->RegAt(1), access, operand};
 }
 
 // A pair uses the very same base vreg twice. For separate accesses,
@@ -2914,7 +2938,6 @@ bool SamePointer(const MaskedAccess& first,
 }
 
 void ReuseMaskedAddresses(x86_64::MachineIR* ir) {
-  if (!host_platform::kHasBMI2) return;
   for (auto* bb : ir->bb_list()) {
     if (bb == ir->bb_list().front() || bb->in_edges().size() != 1) continue;
     auto second = MatchMaskedAccess(bb);
