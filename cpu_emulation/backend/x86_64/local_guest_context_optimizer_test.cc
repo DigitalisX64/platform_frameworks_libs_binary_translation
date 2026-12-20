@@ -1008,6 +1008,40 @@ TEST(MachineIRRecoverySplitGetForwarding, UnmodeledWriteRedefinitionAndCallInval
   }
 }
 
+TEST(MachineIRRecoverySplitGetForwarding, UnmodeledStoreUsesOnlyItsAddress) {
+  for (bool indexed : {false, true}) {
+    Arena arena;
+    x86_64::MachineIR machine_ir(&arena);
+    x86_64::MachineIRBuilder builder(&machine_ir);
+    builder.StartBasicBlock(machine_ir.NewBasicBlock());
+    auto value = machine_ir.AllocVReg();
+    const auto slot = GetThreadStateRegOffset(1);
+    builder.GenGet(value, slot);
+    builder.Gen<Copy>(machine_ir.AllocVReg(), value, kMeta<&x86_64::kGeneralReg64>);
+    auto* next = GenGuestLoadSplit(&machine_ir, &builder);
+    auto* store = builder.Gen<x86_64::MovlOpReg>(
+        {.base = x86_64::kMachineRegRBP,
+         .index = indexed ? machine_ir.AllocVReg() : kInvalidMachineReg,
+         .disp = static_cast<int32_t>(GetThreadStateRegOffset(8))},
+        machine_ir.AllocVReg());
+    // Poison the unused displacement. The direct store is disjoint, but
+    // an unknown index can bring the store back to the recorded slot.
+    store->set_disp2(indexed ? 0 : static_cast<uint32_t>(slot));
+    builder.GenGet(machine_ir.AllocVReg(), slot);
+    builder.Gen<Jump>(kNullGuestAddr);
+
+    x86_64::ForwardGuestContextGetsAcrossRecoverySplits(&machine_ir);
+    ASSERT_EQ(x86_64::CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
+    auto* get = *std::next(next->insn_list().begin());
+    if (indexed) {
+      EXPECT_EQ(get->opcode(), kMachineOpMovqRegMemBaseDisp);
+    } else {
+      ASSERT_EQ(get->opcode(), kMachineOpCopy);
+      EXPECT_EQ(get->RegAt(1), value);
+    }
+  }
+}
+
 // A continuation that another branch also reaches starts its own chain.
 TEST(MachineIRRecoverySplitGetForwarding, JoinBlockIsNotForwarded) {
   Arena arena;

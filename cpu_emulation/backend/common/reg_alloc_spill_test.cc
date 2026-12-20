@@ -16,6 +16,8 @@
 
 #include "gtest/gtest.h"
 
+#include <iterator>
+
 #include "berberis/backend/common/reg_alloc.h"
 #include "berberis/backend/x86_64/machine_ir.h"
 #include "berberis/backend/x86_64/machine_ir_builder.h"
@@ -66,6 +68,55 @@ TEST_F(RegAllocSpillTest, ForwardsTwoIndependentSpillsWithoutChangingConsumers) 
   EXPECT_EQ(mask->RegAt(1), MachineRegs::kRAX);
 }
 
+TEST_F(RegAllocSpillTest, ForwardsMixedWidthGeneralRegisterCopies) {
+  const auto a = SpillSlot(), b = SpillSlot();
+  Move(a, MachineRegs::kR8);
+  builder.Gen<Copy>(b, MachineRegs::kR9, kMeta<&kGeneralReg32>);
+  builder.Gen<MovqRegImm>(MachineRegs::kRCX, 7);
+  auto* low = builder.Gen<Copy>(MachineRegs::kRAX, a, kMeta<&kGeneralReg32>);
+  auto* full = Move(MachineRegs::kRDX, b);
+  builder.Gen<Jump>(kNullGuestAddr);
+  AllocRegs(&ir);
+  EXPECT_EQ(bb->insn_list().size(), 4u);
+  EXPECT_EQ(low->RegAt(1), MachineRegs::kR8);
+  EXPECT_EQ(full->RegAt(1), MachineRegs::kR9);
+  EXPECT_EQ(low->RegKindAt(0).RegClass(), &kGeneralReg32);
+  EXPECT_EQ(full->RegKindAt(0).RegClass(), &kGeneralReg64);
+}
+
+TEST_F(RegAllocSpillTest, DropsOverwrittenSpillsAndUnchangedWriteback) {
+  const auto slot = SpillSlot();
+  Move(slot, MachineRegs::kR8);
+  builder.Gen<MovlRegImm>(MachineRegs::kR8, 1);
+  auto* last = Move(slot, MachineRegs::kR8);
+  auto* read = Move(MachineRegs::kR9, slot);
+  Move(slot, MachineRegs::kR9);
+  auto* again = Move(MachineRegs::kRDX, slot);
+  builder.Gen<Jump>(kNullGuestAddr);
+  AllocRegs(&ir);
+  EXPECT_EQ(bb->insn_list().size(), 5u);
+  EXPECT_EQ(*std::next(bb->insn_list().begin()), last);
+  EXPECT_EQ(read->RegAt(1), slot);
+  EXPECT_EQ(again->RegAt(1), slot);
+}
+
+TEST_F(RegAllocSpillTest, KeepsWritesVisibleToInterveningReadsAndFaults) {
+  const auto slot = SpillSlot();
+  auto* first = Move(slot, MachineRegs::kR8);
+  auto* read = Move(MachineRegs::kR9, slot);
+  Move(slot, MachineRegs::kR10);
+  auto* guarded = builder.Gen<MovqRegImm>(MachineRegs::kRCX, 7);
+  guarded->set_recovery_pc(0x2000);
+  Move(slot, MachineRegs::kR11);
+  Move(MachineRegs::kRDX, slot);
+  builder.Gen<Jump>(kNullGuestAddr);
+  AllocRegs(&ir);
+  EXPECT_EQ(bb->insn_list().size(), 7u);
+  EXPECT_EQ(bb->insn_list().front(), first);
+  EXPECT_EQ(read->RegAt(1), slot);
+  EXPECT_EQ(guarded->recovery_pc(), 0x2000u);
+}
+
 TEST_F(RegAllocSpillTest, PreservesImplicitAndPartialClobbers) {
   const auto a = SpillSlot(), b = SpillSlot();
   Move(a, MachineRegs::kRDX);
@@ -73,7 +124,7 @@ TEST_F(RegAllocSpillTest, PreservesImplicitAndPartialClobbers) {
   auto* reload_a = Move(MachineRegs::kRAX, a);
   Move(b, MachineRegs::kRCX);
   builder.Gen<MovlRegImm>(MachineRegs::kRCX, 1);
-  auto* reload_b = Move(MachineRegs::kRAX, b);
+  auto* reload_b = builder.Gen<Copy>(MachineRegs::kRAX, b, kMeta<&kGeneralReg32>);
   builder.Gen<Jump>(kNullGuestAddr);
   AllocRegs(&ir);
   EXPECT_EQ(reload_a->RegAt(1), a);
