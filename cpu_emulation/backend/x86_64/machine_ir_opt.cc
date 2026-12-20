@@ -104,6 +104,85 @@ void SetInsnArgumentsUsed(const berberis::MachineInsn* insn,
   }
 }
 
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// On the equality edge of an integer subtraction ZF is set and SF, CF
+// and OF are clear. With ARM's inverted borrow the saved NZCV is Z | C.
+// Trace the packed value back through the copies inserted by RenameVRegs.
+bool IsEqualSubtractionNZCV(const MachineBasicBlock* bb, MachineInsnList::iterator xor_it) {
+  if (bb->in_edges().size() != 1 || bb->is_recovery()) {
+    return false;
+  }
+  auto* edge = bb->in_edges().front();
+  auto* pred = edge->src();
+  if (pred == bb || pred->is_recovery() || !edge->insn_list().empty() ||
+      pred->out_edges().size() != 2 || pred->insn_list().size() < 3) {
+    return false;
+  }
+  auto it = pred->insn_list().rbegin();
+  if ((*it)->opcode() != kMachineOpCondBranch) {
+    return false;
+  }
+  const auto* branch = static_cast<const CondBranch*>(*it++);
+  using Cond = CodeEmitter::Condition;
+  if (branch->then_bb() == branch->else_bb() ||
+      !((branch->cond() == Cond::kZero && branch->then_bb() == bb) ||
+        (branch->cond() == Cond::kNotZero && branch->else_bb() == bb))) {
+    return false;
+  }
+  const auto* read = *it++;
+  const auto* sub = *it;
+  if (read->opcode() != kMachineOpReadFlagsWithOverflow || read->has_side_effects() ||
+      read->RegAt(1) != branch->RegAt(0)) {
+    return false;
+  }
+  switch (sub->opcode()) {
+    case kMachineOpCmplRegReg:
+    case kMachineOpCmpqRegReg:
+    case kMachineOpCmplRegImm:
+    case kMachineOpCmpqRegImm:
+    case kMachineOpSublRegReg:
+    case kMachineOpSubqRegReg:
+    case kMachineOpSublRegImm:
+    case kMachineOpSubqRegImm:
+      break;
+    default:
+      return false;
+  }
+  if (sub->has_side_effects() || sub->RegAt(sub->NumRegOperands() - 1) != read->RegAt(1)) {
+    return false;
+  }
+
+  auto value = (*xor_it)->RegAt(0);
+  auto prev = std::make_reverse_iterator(xor_it);
+  if (prev == bb->insn_list().rend() || (*prev)->opcode() != kMachineOpAndlRegImm ||
+      (*prev)->RegAt(0) != value || (*prev)->has_side_effects() ||
+      AsMachineInsnX86_64(*prev)->imm() != kFlagsNZCVMask) {
+    return false;
+  }
+  for (++prev; prev != bb->insn_list().rend(); ++prev) {
+    const auto* insn = *prev;
+    // Loop exits may flush other guest registers before packing NZCV.
+    if (insn->opcode() == kMachineOpMovqMemBaseDispReg && insn->RegAt(0) == kMachineRegRBP &&
+        !insn->recovery_bb() && !insn->recovery_pc()) {
+      continue;
+    }
+    if (insn->opcode() != kMachineOpCopy || insn->has_side_effects()) {
+      return false;
+    }
+    if (insn->RegAt(0) == value) {
+      const auto* reg_class = insn->RegKindAt(1).RegClass();
+      if (!IsGReg(reg_class) || reg_class->RegSize() < 2) {
+        return false;
+      }
+      value = insn->RegAt(1);
+    }
+  }
+  return value.IsVReg() && value == read->RegAt(0);
+}
+#endif
+// endregion
+
 }  // namespace
 
 // Remove COPY and MOVQ instructions which have identical source and destination operands.
@@ -147,6 +226,20 @@ void RemoveDeadCode(MachineIR* machine_ir) {
         continue;
       }
 
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+      // Replace only the final XOR when its own host flags are dead. The
+      // ordinary reverse walk retains any independently used AND or COPY.
+      if (insn->opcode() == kMachineOpXorlRegImm && !insn->has_side_effects() &&
+          AsMachineInsnX86_64(insn)->imm() == CPUState::kFlagCarry &&
+          !is_reg_used[insn->RegAt(1)] && insn->RegAt(0).IsVReg() &&
+          bb != machine_ir->bb_list().front() && IsEqualSubtractionNZCV(bb, insn_it.base())) {
+        insn = machine_ir->NewInsn<MovlRegImm>(insn->RegAt(0),
+                                               CPUState::kFlagZero | CPUState::kFlagCarry);
+        *insn_it.base() = insn;
+      }
+#endif
+// endregion
       SetInsnResultsUnused(insn, is_reg_used);
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)

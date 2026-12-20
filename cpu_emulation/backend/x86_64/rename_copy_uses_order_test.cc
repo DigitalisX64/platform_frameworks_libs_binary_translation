@@ -99,6 +99,30 @@ TEST(MachineIRForwardCopiesTest, KeepZeroExtensionOnlyWhenUpperBitsAreUsed) {
   EXPECT_EQ(bb->insn_list().size(), 4u);
 }
 
+TEST(MachineIRForwardCopiesTest, ForwardBothZeroTestInputsTogether) {
+  Arena arena;
+  MachineIR ir(&arena);
+  MachineIRBuilder builder(&ir);
+  auto* bb = ir.NewBasicBlock();
+  builder.StartBasicBlock(bb);
+  auto src = ir.AllocVReg(), tmp = ir.AllocVReg(), wide = ir.AllocVReg(), live = ir.AllocVReg();
+  builder.Gen<Copy>(tmp, src, kMeta<&kGeneralReg64>);
+  auto* test = builder.Gen<TestlRegReg>(tmp, tmp, kMachineRegFLAGS);
+  builder.Gen<MovlRegReg>(wide, src);
+  auto* high = builder.Gen<TestqRegReg>(wide, wide, kMachineRegFLAGS);
+  builder.Gen<Copy>(live, src, kMeta<&kGeneralReg64>);
+  auto* keep = builder.Gen<TestqRegReg>(live, live, kMachineRegFLAGS);
+  bb->live_out().push_back(live);
+  builder.Gen<Jump>(kNullGuestAddr);
+  ForwardSingleUseCopies(&ir);
+  EXPECT_EQ(CountCopies(bb), 1);
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_EQ(test->RegAt(i), src);
+    EXPECT_EQ(high->RegAt(i), wide);
+    EXPECT_EQ(keep->RegAt(i), live);
+  }
+}
+
 TEST(MachineIRForwardCopiesTest, KeepZeroExtensionBeforeGeneralReg32Copy) {
   Arena arena;
   MachineIR ir(&arena);
@@ -203,6 +227,86 @@ TEST(MachineIRForwardCopiesTest, DropFlagCaptureAfterBothSuccessorCopiesDie) {
 
 TEST(MachineIRForwardCopiesTest, KeepFlagCaptureWhenOneSuccessorReadsIt) {
   CheckFlagCaptureAfterDCE(true);
+}
+
+TEST(MachineIRForwardCopiesTest, FoldNZCVOnlyOnUniqueIntegerEqualityEdge) {
+  using Cond = CodeEmitter::Condition;
+  enum Case { kTaken, kFallthrough, kNotEqual, kAlsoUsed, kOtherEntry, kLiveFlags, kAdd, kFault };
+  for (auto test :
+       {kTaken, kFallthrough, kNotEqual, kAlsoUsed, kOtherEntry, kLiveFlags, kAdd, kFault}) {
+    SCOPED_TRACE(test);
+    Arena arena;
+    MachineIR ir(&arena);
+    MachineIRBuilder builder(&ir);
+    auto* pred = ir.NewBasicBlock();
+    auto* save = ir.NewBasicBlock();
+    auto* other = ir.NewBasicBlock();
+    auto flags = ir.AllocVReg(), raw = ir.AllocVReg();
+    builder.StartBasicBlock(pred);
+    if (test == kAdd) {
+      builder.Gen<AddlRegImm, kNoSSA>(MachineRegs::kRBX, 1, flags);
+    } else if (test == kFallthrough) {
+      builder.Gen<SublRegImm, kNoSSA>(MachineRegs::kRBX, 1, flags);
+    } else {
+      builder.Gen<CmpqRegImm>(MachineRegs::kRBX, 1, flags);
+    }
+    auto* read = builder.Gen<ReadFlagsWithOverflow>(raw, flags);
+    if (test == kFallthrough) {
+      builder.Gen<CondBranch>(Cond::kNotZero, other, save, flags);
+    } else {
+      builder.Gen<CondBranch>(test == kNotEqual ? Cond::kNotZero : Cond::kZero, save, other, flags);
+    }
+    ir.AddEdge(pred, save);
+    ir.AddEdge(pred, other);
+    pred->live_out().push_back(raw);
+    builder.StartBasicBlock(other);
+    if (test == kAlsoUsed || test == kOtherEntry) {
+      other->live_in().push_back(raw);
+      builder.Gen<MovwOpReg>({.base = kMachineRegRBP}, raw);
+    }
+    if (test == kOtherEntry) {
+      other->live_out().push_back(raw);
+      ir.AddEdge(other, save);
+      builder.Gen<Branch>(save);
+    } else {
+      builder.Gen<Jump>(kNullGuestAddr);
+    }
+
+    builder.StartBasicBlock(save);
+    save->live_in().push_back(raw);
+    auto packed = ir.AllocVReg(), scratch = ir.AllocVReg();
+    builder.Gen<Copy>(packed, raw, kMeta<&kGeneralReg32>);
+    auto* flush = builder.Gen<MovqOpReg>({.base = kMachineRegRBP}, MachineRegs::kRBX);
+    if (test == kFault) {
+      flush->set_recovery_pc(4);
+    }
+    builder.Gen<AndlRegImm, kNoSSA>(packed, kFlagsNZCVMask, scratch);
+    builder.Gen<XorlRegImm, kNoSSA>(packed, CPUState::kFlagCarry, scratch);
+    builder.Gen<MovwOpReg>({.base = kMachineRegRBP}, packed);
+    if (test == kLiveFlags) {
+      auto extra = ir.AllocVReg();
+      builder.Gen<ReadFlagsWithOverflow>(extra, scratch);
+      builder.Gen<MovwOpReg>({.base = kMachineRegRBP}, extra);
+    }
+    builder.Gen<Jump>(kNullGuestAddr);
+    ASSERT_EQ(CheckMachineIR(ir), kMachineIRCheckSuccess);
+    RemoveDeadCode(&ir);
+    ASSERT_EQ(CheckMachineIR(ir), kMachineIRCheckSuccess);
+    bool folded = test == kTaken || test == kFallthrough || test == kAlsoUsed;
+    bool needs_raw = !folded || test == kAlsoUsed;
+    EXPECT_EQ(pred->live_out().size(), needs_raw ? 1u : 0u);
+    EXPECT_EQ(*std::next(pred->insn_list().begin()) == read, needs_raw);
+    EXPECT_EQ(CountCopies(save), folded ? 0 : 1);
+    if (folded) {
+      ASSERT_EQ(save->insn_list().size(), 4u);
+      EXPECT_EQ(save->insn_list().front(), flush);
+      auto* mov = *std::next(save->insn_list().begin());
+      ASSERT_EQ(mov->opcode(), kMachineOpMovlRegImm);
+      EXPECT_EQ(mov->RegAt(0), packed);
+      EXPECT_EQ(AsMachineInsnX86_64(mov)->imm(),
+                uint64_t{CPUState::kFlagZero | CPUState::kFlagCarry});
+    }
+  }
 }
 #endif
 

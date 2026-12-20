@@ -31,6 +31,7 @@
   Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit,
                      Register src, uint32_t imm) {
     Register res = AllocTempReg();
+    if (!success()) return res;
     if (!set_flags) {
       // One LEA computes src +/- imm into the result temp (which SetReg then
       // adopts as the destination's home). The 32-bit form wraps and
@@ -262,6 +263,13 @@
         // UBFIZ-like: extract low (imms+1) bits of src, shift left by (reg_size - immr).
         unsigned width = imms + 1;
         unsigned pos = reg_size - immr;
+        // UBFIZ of a word is common for unsigned array indices. MOVL
+        // provides the mask and the following 64-bit shift keeps bit 32.
+        if (is_64bit && width == 32) {
+          as_.Movl(res, src);
+          as_.Shlq(res, static_cast<int8_t>(pos));
+          return res;
+        }
         uint64_t mask = (width >= 64) ? ~uint64_t{0} : ((uint64_t{1} << width) - 1);
         if (is_64bit) {
           as_.Movq(res, src);
@@ -514,6 +522,14 @@
       }
     }
     Register tbi = AllocTempReg();
+    if (!success_) return tbi;
+    if (host_platform::kHasBMI2) {
+      // The destination doubles as the bit count. No extra temp is
+      // needed, even when all guest pointer registers are mapped.
+      as_.Movl(tbi, 56);
+      as_.Bzhiq(tbi, base, tbi);
+      return tbi;
+    }
     as_.Movq(tbi, base);
     as_.Shlq(tbi, static_cast<int8_t>(8));
     as_.Shrq(tbi, static_cast<int8_t>(8));

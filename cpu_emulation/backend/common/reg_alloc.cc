@@ -68,6 +68,12 @@
 #include "berberis/backend/common/lifetime.h"
 #include "berberis/backend/common/lifetime_analysis.h"
 #include "berberis/backend/common/machine_ir.h"
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+#include "berberis/backend/x86_64/machine_ir.h"
+#include "berberis/base/config_globals.h"
+#endif
+// endregion
 #include "berberis/base/arena_alloc.h"
 #include "berberis/base/config.h"
 #include "berberis/base/tracing.h"
@@ -95,6 +101,81 @@ void MergeVRegLifetimeList(VRegLifetimeList* dst,
     dst->splice(dst_pos, *src, curr);
   }
 }
+
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+// A split lifetime can leave a short store/reload pair even though the
+// original register still contains the value. Replace the reload with a
+// register copy, keeping the allocated destination and all consumer operands.
+void ForwardLocalSpills(MachineIR* ir) {
+  const uint32_t first = ir->SpillSlotOffset(0);
+  if (first == ir->FrameSize()) {
+    return;
+  }
+  const uint32_t stride = ir->SpillSlotOffset(1) - first;
+  ArenaVector<unsigned> refs((ir->FrameSize() - first) / stride, 0, ir->arena());
+  // Different lifetimes can share a slot. Count all references, including
+  // cold blocks, before deciding that the store has no other reader.
+  for (auto* bb : ir->bb_list()) {
+    for (auto* insn : bb->insn_list()) {
+      for (int i = 0; i < insn->NumRegOperands(); ++i) {
+        auto reg = insn->RegAt(i);
+        if (!reg.IsSpilledReg()) continue;
+        uint32_t offset = reg.GetSpilledRegIndex();
+        if (offset < first || offset >= ir->FrameSize() || (offset - first) % stride != 0) {
+          return;  // Only handle private allocator slots.
+        }
+        ++refs[(offset - first) / stride];
+      }
+    }
+  }
+
+  auto is_gp_copy = [](const MachineInsn* insn) {
+    return insn->opcode() == kMachineOpCopy && !insn->has_side_effects() &&
+           insn->RegKindAt(0).RegClass() == &x86_64::kGeneralReg64;
+  };
+  for (auto* bb : ir->bb_list()) {
+    auto& insns = bb->insn_list();
+    for (auto it = insns.begin(); it != insns.end();) {
+      auto store = it++;
+      if (!is_gp_copy(*store)) continue;
+      MachineReg slot = (*store)->RegAt(0);
+      MachineReg src = (*store)->RegAt(1);
+      if (!slot.IsSpilledReg() || !x86_64::IsGReg(src) ||
+          refs[(slot.GetSpilledRegIndex() - first) / stride] != 2) {
+        continue;
+      }
+
+      auto next = it;
+      for (int n = 0; n < 16 && next != insns.end(); ++n, ++next) {
+        auto* op = *next;
+        if (op->has_side_effects() || op->opcode() == kMachineOpCallImm ||
+            x86_64::MachineIR::IsControlTransfer(op)) {
+          break;
+        }
+        if (is_gp_copy(op) && op->RegAt(1) == slot && x86_64::IsGReg(op->RegAt(0))) {
+          op->SetRegAt(1, src);
+          insns.erase(store);
+          break;
+        }
+        // Keep recovery points and stack references intact. IsDef includes
+        // implicit operands, partial writes, use-def and early clobbers.
+        if (op->is_copy() && op->RegAt(0) == op->RegAt(1)) continue;
+        bool clobbered = false;
+        for (int i = 0; i < op->NumRegOperands(); ++i) {
+          MachineReg reg = op->RegAt(i);
+          if (reg == x86_64::kMachineRegRSP || (reg == src && op->RegKindAt(i).IsDef())) {
+            clobbered = true;
+            break;
+          }
+        }
+        if (clobbered) break;
+      }
+    }
+  }
+}
+#endif
+// endregion
 
 }  // namespace
 
@@ -354,6 +435,13 @@ void AllocRegs(MachineIR* machine_ir) {
 
   VRegLifetimeAllocator allocator(machine_ir, &lifetimes);
   allocator.Allocate();
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
+    ForwardLocalSpills(machine_ir);
+  }
+#endif
+// endregion
 }
 
 }  // namespace berberis
