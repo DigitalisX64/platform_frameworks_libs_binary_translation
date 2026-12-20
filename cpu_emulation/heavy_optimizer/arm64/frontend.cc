@@ -2819,6 +2819,167 @@ void HeavyOptimizerFrontend::StartInsn() {
   branch_targets_[GetInsnAddr()] = builder_.GetMachineInsnPosition();
 }
 
+namespace {
+
+// An integer memory access ending a recovery split. Require the exact
+// ApplyTbi sequence so the saved address is a fresh, full-width vreg.
+struct MaskedAccess {
+  MachineInsnList::iterator limit;
+  MachineReg base;
+  MachineInsn* access;
+  int base_operand;
+};
+
+std::optional<MaskedAccess> MatchMaskedAccess(MachineBasicBlock* bb) {
+  auto& insns = bb->insn_list();
+  if (bb->is_recovery() || insns.size() < 4 || insns.back()->opcode() != kMachineOpBranch) {
+    return std::nullopt;
+  }
+  auto it = std::prev(insns.end(), 2);
+  auto* access = *it;
+  const auto* recovery = access->recovery_bb();
+  if (!recovery || !recovery->is_recovery() || bb->out_edges().size() != 2) return std::nullopt;
+  const auto* next = static_cast<const Branch*>(insns.back())->then_bb();
+  const auto* a = bb->out_edges()[0]->dst();
+  const auto* b = bb->out_edges()[1]->dst();
+  if (next == recovery || !((a == next && b == recovery) || (b == next && a == recovery))) {
+    return std::nullopt;
+  }
+  int operand;
+  switch (access->opcode()) {
+    case kMachineOpMovqRegMemBaseDisp:
+    case kMachineOpMovlRegMemBaseDisp:
+    case kMachineOpMovsxlqRegMemBaseDisp:
+      operand = 1;
+      break;
+    case kMachineOpMovqMemBaseDispReg:
+    case kMachineOpMovlMemBaseDispReg:
+      operand = 0;
+      break;
+    default:
+      return std::nullopt;
+  }
+  const auto* mask = *--it;
+  const auto* limit = *--it;
+  if (mask->opcode() != kMachineOpBzhiqRegRegReg || mask->RegAt(0) != access->RegAt(operand) ||
+      limit->opcode() != kMachineOpMovqRegImm || limit->RegAt(0) != mask->RegAt(2) ||
+      x86_64::AsMachineInsnX86_64(limit)->imm() != 56) {
+    return std::nullopt;
+  }
+  return MaskedAccess{it, mask->RegAt(1), access, operand};
+}
+
+// A pair uses the very same base vreg twice. For separate accesses,
+// recognize a load followed by another access via the same guest register
+// or a full-width copy made immediately before that load. Only the load's
+// result may be committed between them, and not to the second base.
+bool SamePointer(const MaskedAccess& first,
+                 MachineInsnList::iterator first_begin,
+                 const MaskedAccess& second,
+                 MachineInsnList::iterator second_begin) {
+  if (second_begin == second.limit) return first.base == second.base;
+  if (first.base_operand != 1 || first_begin == first.limit) return false;
+  auto get = [](const MachineInsn* insn) {
+    return insn->opcode() == kMachineOpMovqRegMemBaseDisp &&
+           insn->RegAt(1) == x86_64::kMachineRegRBP;
+  };
+  auto put = [](const MachineInsn* insn) {
+    return insn->opcode() == kMachineOpMovqMemBaseDispReg &&
+           insn->RegAt(0) == x86_64::kMachineRegRBP;
+  };
+  auto slot = [](const MachineInsn* insn) { return x86_64::AsMachineInsnX86_64(insn)->disp(); };
+  auto a = std::prev(first.limit);
+  if (!get(*a) || (*a)->RegAt(0) != first.base) return false;
+  auto b = second_begin;
+  if (put(*b)) {
+    if ((*b)->RegAt(1) != first.access->RegAt(0) || ++b == second.limit) return false;
+  }
+  if (!get(*b) || (*b)->RegAt(0) != second.base) return false;
+  if (b != second_begin && slot(*second_begin) == slot(*b)) return false;
+  // A store may read its data from a register or XZR after reading its base.
+  auto data = std::next(b);
+  if (data != second.limit && (second.base_operand != 0 || std::next(data) != second.limit ||
+                               (!get(*data) && (*data)->opcode() != kMachineOpMovqRegImm) ||
+                               (*data)->RegAt(0) != second.access->RegAt(1))) {
+    return false;
+  }
+  if (slot(*a) == slot(*b)) return true;
+  // MOV Xsaved, Xbase is GET + PUT. A W-register move also has MOVL
+  // between them and cannot establish that the full pointers are equal.
+  if (a == first_begin) return false;
+  auto save = std::prev(a);
+  if (!put(*save) || slot(*save) != slot(*b) || save == first_begin) return false;
+  auto src = std::prev(save);
+  return get(*src) && slot(*src) == slot(*a) && (*src)->RegAt(0) == (*save)->RegAt(1);
+}
+
+void ReuseMaskedAddresses(x86_64::MachineIR* ir) {
+  if (!host_platform::kHasBMI2) return;
+  for (auto* bb : ir->bb_list()) {
+    if (bb == ir->bb_list().front() || bb->in_edges().size() != 1) continue;
+    auto second = MatchMaskedAccess(bb);
+    if (!second) continue;
+    auto* pred = bb->in_edges().front()->src();
+    if (pred == bb) continue;
+    auto first = MatchMaskedAccess(pred);
+    if (!first || static_cast<const Branch*>(pred->insn_list().back())->then_bb() != bb ||
+        !SamePointer(*first, pred->insn_list().begin(), *second, bb->insn_list().begin())) {
+      continue;
+    }
+    // Preserve both faulting instructions and their recovery edges. The
+    // backend removes the second mask and its inputs only if now unused.
+    second->access->SetRegAt(second->base_operand, first->access->RegAt(first->base_operand));
+  }
+}
+
+}  // namespace
+
+// Only ordinary integer operations and guest GPR transfers are safe between a
+// delayed compare and its original position. In particular, do not cross a
+// guest memory access, a FLAGS consumer or a write to either captured input.
+static bool CanDelayCompareAcross(const MachineInsn* op, const MachineInsn* cmp, MachineReg raw) {
+  if (op->recovery_bb() || op->recovery_pc()) return false;
+  switch (op->opcode() & ~(1 << kSSAOpcodeBit)) {
+    case kMachineOpMovqRegMemBaseDisp:
+    case kMachineOpMovqMemBaseDispReg: {
+      const int base = op->opcode() == kMachineOpMovqRegMemBaseDisp ? 1 : 0;
+      const auto disp = x86_64::AsMachineInsnX86_64(op)->disp();
+      if (op->RegAt(base) != x86_64::kMachineRegRBP ||
+          disp - offsetof(ThreadState, cpu.x) > sizeof(CPUState::x) - sizeof(uint64_t)) {
+        return false;
+      }
+      break;
+    }
+    case kMachineOpCopy:
+    case kMachineOpMovlRegReg:
+    case kMachineOpMovqRegImm:
+    case kMachineOpAddlRegImm:
+    case kMachineOpAddqRegImm:
+    case kMachineOpAddlRegReg:
+    case kMachineOpAddqRegReg:
+    case kMachineOpImullRegReg:
+    case kMachineOpImulqRegReg:
+    case kMachineOpShrlRegImm:
+    case kMachineOpShrqRegImm:
+    case kMachineOpAndlRegImm:
+    case kMachineOpAndqRegReg:
+      break;
+    default:
+      return false;
+  }
+  for (int i = 0; i < op->NumRegOperands(); ++i) {
+    if (op->RegAt(i) == raw) return false;
+    if (op->RegKindAt(i).IsInput() && (op->RegAt(i) == x86_64::kMachineRegFLAGS ||
+                                       op->RegKindAt(i).RegClass()->IsSubsetOf(&x86_64::kFLAGS)))
+      return false;
+    if (!op->RegKindAt(i).IsDef()) continue;
+    for (int j = 0; j < cmp->NumRegOperands(); ++j) {
+      if (cmp->RegKindAt(j).IsInput() && op->RegAt(i) == cmp->RegAt(j)) return false;
+    }
+  }
+  return true;
+}
+
 void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
   // Make sure the last basic block isn't empty before fixing iterators in
   // branch_targets.
@@ -2852,6 +3013,67 @@ void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
 
   ResolveJumps();
   FuseCondSelects();
+  // A B.EQ/B.NE separated from CMP/TST by integer arithmetic could not use
+  // the host flags at decode time. Direct entries have now split the blocks,
+  // so a matching setter in this same block dominates the entire gap.
+  using HostCond = x86_64::Assembler::Condition;
+  for (auto* bb : builder_.ir()->bb_list()) {
+    auto& list = bb->insn_list();
+    if (list.size() < 8 || list.back()->opcode() != kMachineOpCondBranch ||
+        bb->out_edges().size() != 2)
+      continue;
+    auto* branch = static_cast<CondBranch*>(list.back());
+    auto test = std::prev(list.end(), 2);
+    auto load = std::prev(test);
+    if ((*test)->opcode() != kMachineOpTestwRegImm ||
+        x86_64::AsMachineInsnX86_64(*test)->imm() != CPUState::kFlagZero ||
+        (*load)->opcode() != kMachineOpMovwRegMemBaseDisp ||
+        (*load)->RegAt(1) != x86_64::kMachineRegRBP ||
+        x86_64::AsMachineInsnX86_64(*load)->disp() != offsetof(ThreadState, cpu.flags) ||
+        (*load)->RegAt(0) != (*test)->RegAt(0) || (*test)->RegAt(1) != branch->RegAt(0) ||
+        (branch->cond() != HostCond::kZero && branch->cond() != HostCond::kNotZero))
+      continue;
+    auto store = std::prev(load);
+    size_t gap = 0;
+    while (store != list.begin() && !IsNZCVStore(*store) && gap < kMaxNZCVGapInsns) {
+      --store;
+      ++gap;
+    }
+    if (!gap || store == list.begin() || !IsNZCVStore(*store)) continue;
+    auto read = store;
+    auto cond =
+        branch->cond() == HostCond::kZero ? Decoder::Condition::kNe : Decoder::Condition::kEq;
+    auto tail = MatchNZCVStoreTail(cond, list.begin(), read);
+    if (!tail || read == list.begin() || tail->host_flags != branch->RegAt(0)) continue;
+    auto cmp = std::prev(read);
+    const auto opcode = (*cmp)->opcode();
+    if (opcode != kMachineOpCmpqRegReg && opcode != kMachineOpCmplRegReg &&
+        opcode != kMachineOpCmpqRegImm && opcode != kMachineOpCmplRegImm &&
+        opcode != kMachineOpTestqRegReg && opcode != kMachineOpTestlRegReg)
+      continue;
+    if ((*cmp)->RegAt((*cmp)->NumRegOperands() - 1) != tail->host_flags ||
+        !std::all_of(std::next(store), load, [&](const MachineInsn* op) {
+          return CanDelayCompareAcross(op, *cmp, tail->raw);
+        }))
+      continue;
+    auto* left = bb->out_edges()[0]->dst();
+    auto* right = bb->out_edges()[1]->dst();
+    if (left == bb || right == bb || left == builder_.ir()->bb_list().front() ||
+        right == builder_.ir()->bb_list().front() || left->in_edges().size() != 1 ||
+        right->in_edges().size() != 1)
+      continue;
+    // Keep the exact NZCV packing on both exits. The compare's inputs remain
+    // live in vregs from their original reads, even if a guest slot changes.
+    for (auto it = store; it != read; --it) {
+      left->insn_list().push_front(builder_.ir()->CloneInsn(*it));
+    }
+    right->insn_list().splice(right->insn_list().begin(), list, std::next(read), std::next(store));
+    list.splice(load, list, cmp, std::next(read));
+    list.erase(load, std::next(test));
+    branch->set_cond(tail->host_cond);
+  }
+  // ResolveJumps has exposed all direct entries that could bypass the mask or MOV.
+  ReuseMaskedAddresses(builder_.ir());
 }
 
 // ---------------------------------------------------------------------------

@@ -25,6 +25,17 @@
 namespace berberis::x86_64 {
 
 // region digitalis
+namespace {
+
+// CBZ/CBNZ test the same value twice. Treat the two operands as one
+// logical use, and always rewrite them together.
+bool IsSelfTest(const berberis::MachineInsn* insn) {
+  return (insn->opcode() == kMachineOpTestqRegReg || insn->opcode() == kMachineOpTestlRegReg) &&
+         insn->RegAt(0) == insn->RegAt(1);
+}
+
+}  // namespace
+
 // ARM64 mixes two-address updates and SSA operations. Once LEA and VEX
 // selection have made inputs read-only, fold local full-width copies into
 // those inputs without globally renaming mutable registers.
@@ -36,6 +47,7 @@ void ForwardSingleUseCopies(MachineIR* ir) {
     }
     for (auto* insn : bb->insn_list()) {
       for (int i = 0; i < insn->NumRegOperands(); ++i) {
+        if (i == 1 && IsSelfTest(insn)) continue;
         MachineReg reg = insn->RegAt(i);
         if (reg.IsVReg()) ++refs[reg.GetVRegIndex()];
       }
@@ -92,7 +104,12 @@ void ForwardSingleUseCopies(MachineIR* ir) {
         }
         if (conflict) break;
         if (input >= 0) {
-          op->SetRegAt(input, src);
+          if (IsSelfTest(op)) {
+            op->SetRegAt(0, src);
+            op->SetRegAt(1, src);
+          } else {
+            op->SetRegAt(input, src);
+          }
           folded = true;
           break;
         }

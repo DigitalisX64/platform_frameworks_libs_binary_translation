@@ -4534,6 +4534,18 @@ TEST_F(Arm64LiteTranslateRegionTest, LdtrSignedLoadsInterpreter) {
   EXPECT_EQ(state_.cpu.x[0], 0xFFFFFFFF80000000ULL) << "LDTRSW sign-extends word to Xt";
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, ScaledWordAndPointerArithmeticPreserveNZCV) {
+  static const uint32_t code[] = {UbfmX(0, 0, 62, 31), AddImmX(1, 1, 16), SubImmX(2, 1, 17)};
+  state_.cpu.flags = CPUState::kFlagOverflow | CPUState::kFlagCarry;
+  state_.cpu.x[0] = 0x12345678ffffffffULL;
+  state_.cpu.x[1] = UINT64_MAX - 7;
+  EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  EXPECT_EQ(state_.cpu.x[0], 0x3fffffffcULL);
+  EXPECT_EQ(state_.cpu.x[1], 8u);
+  EXPECT_EQ(state_.cpu.x[2], UINT64_MAX - 8);
+  EXPECT_EQ(state_.cpu.flags, CPUState::kFlagOverflow | CPUState::kFlagCarry);
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, AddImmediate) {
   static const uint32_t code[] = {
       MovzX(0, 100),      // MOVZ X0, #100

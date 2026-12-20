@@ -18,6 +18,39 @@ constexpr auto kMachineRegXMM3 = MachineRegs::kXMM3;
 constexpr auto kMachineRegXMM4 = MachineRegs::kXMM4;
 constexpr auto kMachineRegXMM5 = MachineRegs::kXMM5;
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+TEST(MachineIRRemoveNopRegMovesTest, LogicMayFeedMatchingRegisterZeroBranch) {
+  for (int mode = 0; mode < 5; ++mode) {
+    Arena arena;
+    MachineIR ir(&arena);
+    auto* bb = ir.NewBasicBlock();
+    auto* taken = ir.NewBasicBlock();
+    auto* other = ir.NewBasicBlock();
+    MachineIRBuilder builder(&ir);
+    builder.StartBasicBlock(bb);
+    builder.Gen<XorlRegReg, kNoSSA>(kMachineRegRBX, kMachineRegRCX, kMachineRegFLAGS);
+    if (mode == 1) {
+      builder.Gen<TestqRegReg>(kMachineRegRBX, kMachineRegRBX, kMachineRegFLAGS);
+    } else {
+      if (mode == 2) builder.Gen<MovlRegImm>(kMachineRegRBX, 1);
+      builder.Gen<TestlRegReg>(mode == 3 ? kMachineRegRCX : kMachineRegRBX,
+                               mode == 4 ? kMachineRegRCX : kMachineRegRBX,
+                               kMachineRegFLAGS);
+    }
+    builder.Gen<CondBranch>(CodeEmitter::Condition::kZero, taken, other, kMachineRegFLAGS);
+    for (auto* succ : {taken, other}) {
+      ir.AddEdge(bb, succ);
+      builder.StartBasicBlock(succ);
+      builder.Gen<Jump>(kNullGuestAddr);
+    }
+    const auto size = bb->insn_list().size();
+    RemoveNopRegMoves(&ir);
+    EXPECT_EQ(bb->insn_list().size(), size - (mode == 0));
+    EXPECT_EQ(CheckMachineIR(ir), kMachineIRCheckSuccess);
+  }
+}
+#endif
+
 TEST(MachineIRRemoveNopRegMovesTest, RemovesHostRegisterMovedToItself) {
   Arena arena;
   MachineIR machine_ir(&arena);
