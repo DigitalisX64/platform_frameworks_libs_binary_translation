@@ -1459,7 +1459,13 @@
           SimdRegister xn = AllocTempSimdReg();
           SimdRegister xm = AllocTempSimdReg();
           if (!success()) { return; }
-          LoadFpBinary(xn, xm, args.rn, args.rm, 16);
+          LoadFpBinary(xn, xm, args.rn, args.rm, args.q ? 16 : 8);
+          // A narrow load clears unused lanes, but DIVPS on those zeroes
+          // would still raise invalid. Duplicate only the active operands.
+          if (!args.q && args.opcode == Decoder::AdvSimdThreeSameOpcode::kFdivV) {
+            as_.Punpcklqdq(xn, xn);
+            as_.Punpcklqdq(xm, xm);
+          }
           if (is_double) {
             switch (args.opcode) {
               case Decoder::AdvSimdThreeSameOpcode::kFaddV: as_.Addpd(xn, xm); break;
