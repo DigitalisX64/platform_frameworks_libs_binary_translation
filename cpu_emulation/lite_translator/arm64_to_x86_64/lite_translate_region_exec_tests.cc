@@ -14641,6 +14641,150 @@ constexpr uint32_t FmlsVec2D(uint8_t rd, uint8_t rn, uint8_t rm) {
          (static_cast<uint32_t>(rn) << 5) | rd;
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, FmaSingleSubnormalOperand) {
+  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
+  const auto saved = _mm_getcsr();
+  for (bool flush : {false, true}) {
+    state_.cpu.cached_fpcr = flush ? 1u << 24 : 0;
+    state_.cpu.emulated_fpsr = 1u << 27;
+    state_.cpu.v[1] = 0x1a000080u;
+    state_.cpu.v[2] = 0x19ffff00u;
+    state_.cpu.v[3] = 0x00400001u;
+    static const uint32_t code[] = {0x1f020c23u};  // fmadd s3, s1, s2, s3
+    _mm_setcsr(flush ? 0x9fc0u : 0x1f80u);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.v[3], static_cast<__uint128_t>(flush ? 0u : 0x00400001u));
+    EXPECT_EQ(state_.cpu.emulated_fpsr & 0x08000080u, flush ? 0x08000080u : 0x08000000u);
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FmaSingleTinyBeforeRounding) {
+  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
+  const auto saved = _mm_getcsr();
+  for (bool flush : {false, true}) {
+    state_.cpu.cached_fpcr = flush ? 1u << 24 : 0;
+    state_.cpu.emulated_fpsr = 1u << 27;
+    state_.cpu.v[1] = 0x80800000u;
+    state_.cpu.v[2] = state_.cpu.v[3] = 0x00800000u;
+    static const uint32_t code[] = {0x1f020c23u};  // fmadd s3, s1, s2, s3
+    _mm_setcsr(flush ? 0x9fc0u : 0x1f80u);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.v[3], static_cast<__uint128_t>(flush ? 0u : 0x00800000u));
+    EXPECT_EQ(state_.cpu.emulated_fpsr, (1u << 27) | (flush ? 8u : 24u));
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FmaSingleDoubleRoundingAndAliasing) {
+  // A binary32 midpoint plus 2^-70. A naive binary64 sum followed by
+  // conversion to binary32 rounds to 0x3f801000 instead of 0x3f801001.
+  state_.cpu.v[1] = state_.cpu.v[2] = 0x3f800800u;
+  state_.cpu.v[3] = 0x1c800000u;
+  static const uint32_t code[] = {
+      MovzX(0, 11),
+      MovzX(1, 12),
+      MovzX(2, 13),
+      0x1f020c21u,  // fmadd s1, s1, s2, s3
+      AddImmX(2, 2, 14),
+  };
+  ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  EXPECT_EQ(state_.cpu.v[1], static_cast<__uint128_t>(0x3f801001u));
+  EXPECT_EQ(state_.cpu.v[2], static_cast<__uint128_t>(0x3f800800u));
+  EXPECT_EQ(state_.cpu.x[0], 11u);
+  EXPECT_EQ(state_.cpu.x[1], 12u);
+  EXPECT_EQ(state_.cpu.x[2], 27u);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FmaSingleVectorRoundingAcrossPairs) {
+  // Only one lane at a time needs a midpoint correction.
+  for (unsigned lane = 0; lane < 4; ++lane) {
+    uint32_t n[]{0x40000000, 0x40000000, 0x40000000, 0x40000000};
+    uint32_t m[]{0x40400000, 0x40400000, 0x40400000, 0x40400000};
+    uint32_t a[]{0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000};
+    n[lane] = m[lane] = 0x3f800800;
+    a[lane] = 0x1c800000;
+    std::memcpy(&state_.cpu.v[1], n, sizeof(n));
+    std::memcpy(&state_.cpu.v[2], m, sizeof(m));
+    std::memcpy(&state_.cpu.v[0], a, sizeof(a));
+    static const uint32_t code[] = {FmlaVec4S(0, 1, 2)};
+    ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+    std::memcpy(a, &state_.cpu.v[0], sizeof(a));
+    for (unsigned j = 0; j < 4; ++j) {
+      EXPECT_EQ(a[j], j == lane ? 0x3f801001u : 0x40e00000u);
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FmaSingleVectorIgnoresUnusedNaNs) {
+  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
+  uint32_t x[]{0x3f800000, 0x40000000, 0x7f800001, 0x7f800001};
+  std::memcpy(&state_.cpu.v[0], x, sizeof(x));
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(0x1f80);
+  state_.cpu.emulated_fpsr = 1u << 27;
+  static const uint32_t code[] = {FmlaVec2S(0, 0, 0)};
+  const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(state_.cpu.v[0], static_cast<__uint128_t>(0x40c0000040000000ULL));
+  EXPECT_EQ(state_.cpu.emulated_fpsr, 1u << 27);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, DeferredFmaKeepsRegisterBeforeRename) {
+  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
+  // FZ forces the deferred helper. The ADD after it changes X0's mapping,
+  // but must read the value held in the previous physical register.
+  static const uint32_t code[] = {
+      MovzX(0, 41),
+      0x1f020c20u,  // fmadd s0, s1, s2, s3
+      AddImmX(0, 0, 1),
+  };
+  StoreVec4S(state_.cpu, 1, 2.f, 0.f, 0.f, 0.f);
+  StoreVec4S(state_.cpu, 2, 3.f, 0.f, 0.f, 0.f);
+  StoreVec4S(state_.cpu, 3, 5.f, 0.f, 0.f, 0.f);
+  state_.cpu.cached_fpcr = 1u << 24;
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(0x9fc0u);
+  const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(state_.cpu.x[0], 42u);
+  EXPECT_EQ(state_.cpu.v[0], static_cast<__uint128_t>(std::bit_cast<uint32_t>(11.f)));
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, FmaSinglePreservesMappingsAndFlags) {
+  // Leave odd, then even, numbers of caller-saved registers live over
+  // the calls. Use both the saved values and the scalar results afterwards.
+  static const uint32_t code[] = {
+      MovzX(0, 11),     MovzX(1, 12),     MovzX(2, 13),     MovzX(3, 14),
+      0x1f020c20u,  // fmadd s0, s1, s2, s3
+      0x1f220c27u,  // fnmadd s7, s1, s2, s3 (always calls the helper without FMA3)
+      MovzX(4, 15),     MovzX(5, 16),     MovzX(6, 17),
+      0x1f028024u,  // fmsub s4, s1, s2, s0
+      0x1f220c25u,  // fnmadd s5, s1, s2, s3
+      0x1f228c26u,  // fnmsub s6, s1, s2, s3
+      AddImmX(0, 0, 1), AddImmX(1, 1, 1), AddImmX(2, 2, 1), AddImmX(3, 3, 1),
+      AddImmX(4, 4, 1), AddImmX(5, 5, 1), AddImmX(6, 6, 1),
+  };
+  StoreVec4S(state_.cpu, 1, 2.f, 1.f, 3.f, 9.f);
+  StoreVec4S(state_.cpu, 2, 3.f, 7.f, 3.f, 9.f);
+  StoreVec4S(state_.cpu, 3, 5.f, 9.f, 3.f, 9.f);
+  state_.cpu.flags = 0x4101;
+  state_.cpu.emulated_fpsr = 1u << 27;
+  ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  for (unsigned i = 0; i < 7; ++i) EXPECT_EQ(state_.cpu.x[i], 12u + i);
+  EXPECT_EQ(state_.cpu.flags, 0x4101u);
+  EXPECT_NE(state_.cpu.emulated_fpsr & (1u << 27), 0u);
+  EXPECT_EQ(state_.cpu.v[0], static_cast<__uint128_t>(std::bit_cast<uint32_t>(11.f)));
+  EXPECT_EQ(state_.cpu.v[4], static_cast<__uint128_t>(std::bit_cast<uint32_t>(5.f)));
+  EXPECT_EQ(state_.cpu.v[5], static_cast<__uint128_t>(std::bit_cast<uint32_t>(-11.f)));
+  EXPECT_EQ(state_.cpu.v[6], static_cast<__uint128_t>(std::bit_cast<uint32_t>(1.f)));
+  EXPECT_EQ(state_.cpu.v[7], static_cast<__uint128_t>(std::bit_cast<uint32_t>(-11.f)));
+}
+
 // .4S FMLA: Vd[i] += Vn[i] * Vm[i] across four lanes.
 TEST_F(Arm64LiteTranslateRegionTest, FmlaVec4SAllLanes) {
   StoreVec4S(state_.cpu, 1, 2.0f, 1.5f, -3.0f, 4.0f);
@@ -31129,6 +31273,144 @@ constexpr uint32_t FdivS(uint8_t rd, uint8_t rn, uint8_t rm) {
 }
 constexpr uint32_t FdivD(uint8_t rd, uint8_t rn, uint8_t rm) {
   return FpBinaryScalar(0x1E601800, rd, rn, rm);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, AdjacentFpAcrossFastAndSlowFma) {
+  if (host_platform::kHasFMA) GTEST_SKIP() << "Covers software FMA";
+  const auto saved = _mm_getcsr();
+  for (bool flush : {false, true}) {
+    state_.cpu.cached_fpcr = flush ? 1u << 24 : 0;
+    StoreFp32(state_.cpu, 1, 2.f);
+    StoreFp32(state_.cpu, 2, 3.f);
+    StoreFp32(state_.cpu, 3, 5.f);
+    static const uint32_t code[] = {
+        FmulS(0, 1, 2),
+        0x1f020020u,  // fmadd s0, s1, s2, s0
+        0x1f000c24u,  // fmadd s4, s1, s0, s3
+        FsubS(5, 3, 4),
+    };
+    _mm_setcsr(flush ? 0x9fc0u : 0x1f80u);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.v[0], static_cast<__uint128_t>(std::bit_cast<uint32_t>(12.f)));
+    EXPECT_EQ(state_.cpu.v[4], static_cast<__uint128_t>(std::bit_cast<uint32_t>(29.f)));
+    EXPECT_EQ(state_.cpu.v[5], static_cast<__uint128_t>(std::bit_cast<uint32_t>(-24.f)));
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, AdjacentFpReusesEitherOperandAndClearsUpperLanes) {
+  StoreVec4S(state_.cpu, 1, 2.f, 4.f, 8.f, 16.f);
+  StoreVec4S(state_.cpu, 2, 3.f, 5.f, 7.f, 9.f);
+  static const uint32_t code[] = {
+      FaddVec4S(0, 1, 2),
+      FmulVec4S(3, 2, 0),
+      FsubS(3, 3, 1),  // The packed producer has nonzero upper lanes.
+      FsubS(4, 2, 3),
+      FmulS(5, 4, 4),
+      FaddVec4S(6, 5, 1),
+  };
+  ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  EXPECT_EQ(state_.cpu.v[3], static_cast<__uint128_t>(std::bit_cast<uint32_t>(13.f)));
+  EXPECT_EQ(state_.cpu.v[4], static_cast<__uint128_t>(std::bit_cast<uint32_t>(-10.f)));
+  EXPECT_EQ(state_.cpu.v[5], static_cast<__uint128_t>(std::bit_cast<uint32_t>(100.f)));
+  StoreVec4S(state_.cpu, 7, 102.f, 4.f, 8.f, 16.f);
+  EXPECT_EQ(state_.cpu.v[6], state_.cpu.v[7]);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, AdjacentFpObservesNanCorrection) {
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(0x1f80u);
+  state_.cpu.v[1] = 0;
+  static const uint32_t code[] = {FdivS(2, 1, 1), FaddS(3, 2, 1)};
+  const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(state_.cpu.v[2], static_cast<__uint128_t>(0x7fc00000u));
+  EXPECT_EQ(state_.cpu.v[3], state_.cpu.v[2]);
+  EXPECT_NE(state_.cpu.emulated_fpsr & 1u, 0u);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, AdjacentScalarNaNFixKeepsPayloadAndFlags) {
+  // Forward the divisor first. This puts the quotient in the second
+  // temporary, which the following FSQRT must not use as its own scratch.
+  static const uint32_t code[] = {FaddD(2, 2, 3), FdivD(1, 1, 2), FsqrtD(1, 1), FmulD(4, 1, 2)};
+  struct Case {
+    uint64_t input, output;
+    bool invalid;
+  };
+  constexpr Case cases[] = {
+      {0xbff0000000000000ULL, 0x7ff8000000000000ULL, true},   // -1
+      {0xfff8000000000123ULL, 0xfff8000000000123ULL, false},  // negative qNaN
+      {0x7ff0000000000123ULL, 0x7ff8000000000123ULL, true},   // sNaN
+      {0x8000000000000000ULL, 0x8000000000000000ULL, false},  // -0
+      {0x7ff0000000000000ULL, 0x7ff0000000000000ULL, false},  // +inf
+  };
+  const auto saved = _mm_getcsr();
+  for (const auto& c : cases) {
+    state_.cpu.v[1] = (~__uint128_t{0} << 64) | c.input;
+    StoreFp64(state_.cpu, 2, 1.0);
+    state_.cpu.v[3] = 0;
+    state_.cpu.v[4] = ~__uint128_t{0};
+    state_.cpu.flags = CPUState::kFlagCarry;
+    state_.cpu.emulated_fpsr = 1u << 27;
+    _mm_setcsr(0x1f80u);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.v[1], static_cast<__uint128_t>(c.output));
+    EXPECT_EQ(state_.cpu.v[4], state_.cpu.v[1]);
+    EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry);
+    EXPECT_EQ(state_.cpu.emulated_fpsr & ((1u << 27) | 1u), (1u << 27) | c.invalid);
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, AdjacentSqrtConsumesBothFmaPaths) {
+  static const uint32_t code[] = {0x1f020020u,  // FMADD S0, S1, S2, S0
+                                  FsqrtS(0, 0),
+                                  FdivS(0, 2, 0),
+                                  FmulS(4, 0, 1)};
+  const auto saved = _mm_getcsr();
+  for (bool flush : {false, true}) {
+    state_.cpu.cached_fpcr = flush ? 1u << 24 : 0;
+    StoreVec4S(state_.cpu, 0, 3.f, 4.f, 5.f, 6.f);
+    StoreFp32(state_.cpu, 1, 2.f);
+    StoreFp32(state_.cpu, 2, 3.f);
+    _mm_setcsr(flush ? 0x9fc0u : 0x1f80u);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.v[0], static_cast<__uint128_t>(std::bit_cast<uint32_t>(1.f)));
+    EXPECT_EQ(state_.cpu.v[4], static_cast<__uint128_t>(std::bit_cast<uint32_t>(2.f)));
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, AdjacentScalarNaNGuardElidesReload) {
+  auto size = [](uint8_t rm) {
+    const uint32_t code[] = {FsqrtS(2, 1), FdivS(3, 1, rm), FmulS(4, 1, 3)};
+    const auto start = ToGuestAddr(code);
+    MachineCode mc;
+    auto [ok, end] = TryLiteTranslateRegion(
+        start, &mc, {.end_pc = start + sizeof(code), .allow_dispatch = false});
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(end, start + sizeof(code));
+    return mc.code_offset();
+  };
+  EXPECT_LT(size(2), size(5));
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, AdjacentFpLoadElidesReload) {
+  auto size = [](uint8_t rm) {
+    const uint32_t code[] = {LdrSUoff(2, 0, 0), FsubS(3, 1, rm)};
+    const GuestAddr start = ToGuestAddr(code);
+    MachineCode mc;
+    auto [ok, end] = TryLiteTranslateRegion(
+        start, &mc, {.end_pc = start + sizeof(code), .allow_dispatch = false});
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(end, start + sizeof(code));
+    return mc.code_offset();
+  };
+  EXPECT_LT(size(2), size(4));
 }
 
 // FADD S — NaN operand poisons the result (quiet NaN propagates).

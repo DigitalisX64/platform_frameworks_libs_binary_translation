@@ -1291,8 +1291,7 @@
       } else {
         // Load from memory, store to ThreadState SIMD register.
         as_.Movdqu(xmm, {.base = base, .disp = offset});
-        int32_t vreg_offset = VRegOffset(args.rt);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+        StoreFpResult(args.rt, xmm, 16);
       }
       return;
     }
@@ -1307,31 +1306,28 @@
         as_.Movq(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
         as_.Movq({.base = base, .disp = offset}, xmm);
       } else {
-        as_.Pxor(xmm, xmm);  // Zero upper 64 bits.
         as_.Movq(xmm, {.base = base, .disp = offset});
-        int32_t vreg_offset = VRegOffset(args.rt);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+        StoreFpResult(args.rt, xmm, 8);
       }
       return;
     }
     // 32-bit (S-register) load/store.
     if (args.size == Decoder::SimdLoadStoreSize::k32bit) {
-      Register tmp = AllocTempReg();
-      if (tmp == no_register) { Undefined(); return; }
-
-      int32_t offset = args.offset;
-      int32_t vreg_offset = VRegOffset(args.rt);
+      const int32_t offset = static_cast<int32_t>(args.offset);
       if (args.is_store) {
-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
+        Register tmp = AllocTempReg();
+        if (tmp == no_register) {
+          Undefined();
+          return;
+        }
+        as_.Movl(tmp, {.base = Assembler::rbp, .disp = VRegOffset(args.rt)});
         as_.Movl({.base = base, .disp = offset}, tmp);
       } else {
-        // Zero the full 128-bit register, then load 32 bits.
+        // Load before committing Vt. A fault must leave its old value intact.
         SimdRegister xmm = AllocTempSimdReg();
         if (!success()) { return; }
-        as_.Pxor(xmm, xmm);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
-        as_.Movl(tmp, {.base = base, .disp = offset});
-        as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
+        as_.Movss(xmm, {.base = base, .disp = offset});
+        StoreFpResult(args.rt, xmm, 4);
       }
       return;
     }
