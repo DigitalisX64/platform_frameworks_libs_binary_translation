@@ -69,6 +69,12 @@
 #include "berberis/backend/common/lifetime.h"
 #include "berberis/backend/common/lifetime_analysis.h"
 #include "berberis/backend/common/machine_ir.h"
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+#include "berberis/backend/x86_64/machine_ir.h"
+#include "berberis/base/config_globals.h"
+#endif
+// endregion
 #include "berberis/base/arena_alloc.h"
 #include "berberis/base/arena_list.h"
 #include "berberis/base/arena_vector.h"
@@ -81,6 +87,104 @@
 namespace berberis {
 
 namespace {
+
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+// A split lifetime can leave a short store/reload pair even though the
+// original register still contains the value. Replace the reload with a
+// register copy, keeping the allocated destination and all consumer operands.
+void ForwardLocalSpills(MachineIR* ir) {
+  const uint32_t first = ir->SpillSlotOffset(0);
+  if (first == ir->FrameSize()) {
+    return;
+  }
+  const uint32_t stride = ir->SpillSlotOffset(1) - first;
+  ArenaVector<unsigned> refs((ir->FrameSize() - first) / stride, 0, ir->arena());
+  // Different lifetimes can share a slot. Count all references, including
+  // cold blocks, before deciding that the store has no other reader.
+  for (auto* bb : ir->bb_list()) {
+    for (auto* insn : bb->insn_list()) {
+      for (int i = 0; i < insn->NumRegOperands(); ++i) {
+        auto reg = insn->RegAt(i);
+        if (!reg.IsSpilledReg()) continue;
+        uint32_t offset = reg.GetSpilledRegIndex();
+        if (offset < first || offset >= ir->FrameSize() || (offset - first) % stride != 0) {
+          return;  // Only handle private allocator slots.
+        }
+        ++refs[(offset - first) / stride];
+      }
+    }
+  }
+
+  auto is_gp_copy = [](const MachineInsn* insn) {
+    if (insn->opcode() != kMachineOpPseudoCopy || insn->has_side_effects()) return false;
+    // PseudoCopy::Emit uses MOVQ for GP stores, reloads and register transfers,
+    // even when the consumer only needs a word or byte (kGeneralReg32).
+    // This does not apply to real MOVL instructions or to XMM copies.
+    const auto* cls = insn->RegKindAt(0).RegClass();
+    return cls == &x86_64::kReg64 || cls == &x86_64::kReg32;
+  };
+  for (auto* bb : ir->bb_list()) {
+    auto& insns = bb->insn_list();
+    for (auto it = insns.begin(); it != insns.end();) {
+      auto store = it++;
+      if (!is_gp_copy(*store)) continue;
+      MachineReg slot = (*store)->RegAt(0);
+      MachineReg src = (*store)->RegAt(1);
+      if (!slot.IsSpilledReg() || !x86_64::IsGReg(src) || src == x86_64::kMachineRegRSP) {
+        continue;
+      }
+
+      const size_t slot_idx = (slot.GetSpilledRegIndex() - first) / stride;
+      // Writing a value straight back to the slot it came from changes
+      // nothing, even if other blocks also use the slot.
+      if (store != insns.begin()) {
+        auto* prev = *std::prev(store);
+        if (is_gp_copy(prev) && prev->RegAt(0) == src && prev->RegAt(1) == slot) {
+          --refs[slot_idx];
+          insns.erase(store);
+          continue;
+        }
+      }
+      const bool unique_pair = refs[slot_idx] == 2;
+      auto next = it;
+      for (int n = 0; n < 16 && next != insns.end(); ++n, ++next) {
+        auto* op = *next;
+        if (op->has_side_effects() || op->opcode() == kMachineOpCallImm ||
+            x86_64::MachineIR::IsControlTransfer(op)) {
+          break;
+        }
+        // The first write to a private slot is dead if the next reference
+        // unconditionally overwrites the same eight bytes in this block.
+        if (is_gp_copy(op) && op->RegAt(0) == slot && x86_64::IsGReg(op->RegAt(1))) {
+          --refs[slot_idx];
+          insns.erase(store);
+          break;
+        }
+        if (unique_pair && is_gp_copy(op) && op->RegAt(1) == slot && x86_64::IsGReg(op->RegAt(0))) {
+          op->SetRegAt(1, src);
+          insns.erase(store);
+          break;
+        }
+        // Keep recovery points and stack references intact. IsDef includes
+        // implicit operands, partial writes, use-def and early clobbers.
+        if (op->is_copy() && op->RegAt(0) == op->RegAt(1)) continue;
+        bool clobbered = false;
+        for (int i = 0; i < op->NumRegOperands(); ++i) {
+          MachineReg reg = op->RegAt(i);
+          if (reg == slot || reg == x86_64::kMachineRegRSP ||
+              (unique_pair && reg == src && op->RegKindAt(i).IsDef())) {
+            clobbered = true;
+            break;
+          }
+        }
+        if (clobbered) break;
+      }
+    }
+  }
+}
+#endif
+// endregion
 
 // Lifetimes themselves are owned by lifetime list populated by lifetime
 // analysis. Use list of pointers to track lifetimes currently allocated
@@ -395,6 +499,13 @@ void AllocRegs(MachineIR* machine_ir) {
 
   VRegLifetimeAllocator allocator(machine_ir, &lifetimes);
   allocator.Allocate();
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__x86_64__)
+  if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
+    ForwardLocalSpills(machine_ir);
+  }
+#endif
+  // endregion
 }
 
 }  // namespace berberis

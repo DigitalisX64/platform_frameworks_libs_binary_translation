@@ -37,8 +37,11 @@ class SemanticsPlayer {
     // Rn=31 means SP for ADD/SUB (immediate).
     Register src = GetRegOrSp(args.src);
     if constexpr (requires { listener_->CompareImm(args.is_64bit, src, args.imm); }) {
-      if (args.is_sub && args.set_flags && args.dst == 31) {
-        listener_->CompareImm(args.is_64bit, src, args.imm);
+      // CMN #k has the same NZCV as CMP #-k for nonzero ARM immediates.
+      // The negated imm12 (optionally shifted by 12) fits a signed imm32.
+      // CMN #0 clears carry, whereas CMP #0 always sets it.
+      if (args.set_flags && args.dst == 31 && (args.is_sub || args.imm != 0)) {
+        listener_->CompareImm(args.is_64bit, src, args.is_sub ? args.imm : 0u - args.imm);
         return;
       }
     }

@@ -19,11 +19,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <utility>
 
 #include <sys/mman.h>
 #include <unistd.h>
+#include <xmmintrin.h>
 
 #include "berberis/assembler/machine_code.h"
 #include "berberis/backend/x86_64/code_gen.h"
@@ -864,6 +867,30 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AddsImmW32CarryOut) {
   EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
   EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
   EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, CmnImmPreservesNZCVAtWrapAndOverflow) {
+  for (bool wide : {false, true}) {
+    const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
+    const uint64_t sign = (mask >> 1) + 1;
+    for (uint32_t k : {0u, 11u, 0xfffu << 12}) {
+      uint32_t imm = k > 4095 ? k >> 12 : k;
+      uint32_t code[] = {(wide ? AddsImmX(31, 1, imm) : AddsImmW(31, 1, imm)) |
+                         (k > 4095 ? 1u << 22 : 0u)};
+      for (uint64_t x : {mask - k, mask - k + 1, mask - k + 2, sign - 1, sign, uint64_t{0}}) {
+        x &= mask;
+        state_.cpu.x[1] = x | ~mask;
+        state_.cpu.insn_addr = ToGuestAddr(code);
+        ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
+        const auto result = (x + k) & mask;
+        EXPECT_EQ(state_.cpu.x[1], x | ~mask);
+        EXPECT_EQ(bool(state_.cpu.flags & CPUState::kFlagNegative), bool(result & sign));
+        EXPECT_EQ(bool(state_.cpu.flags & CPUState::kFlagZero), result == 0);
+        EXPECT_EQ(bool(state_.cpu.flags & CPUState::kFlagCarry), result < x);
+        EXPECT_EQ(bool(state_.cpu.flags & CPUState::kFlagOverflow), x < sign && result >= sign);
+      }
+    }
+  }
 }
 
 // CMP (SUBS to XZR): flags set, result discarded, x[0] untouched.
@@ -3929,6 +3956,95 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, LdrswLiteralSignExtends) {
   ASSERT_TRUE(ok);
   EXPECT_EQ(landed, stop_pc);
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0xFFFFFFFF80000000ULL});  // sign-extended
+}
+
+// Inspect the memory operands before the backend's dead-code pass. Even when
+// the address calculation is shared, the two fault PCs must remain distinct.
+TEST_F(Arm64HeavyOptimizerFrontendTest, ReuseMaskedBaseOnlyOnDominatedAccesses) {
+  auto check = [](std::initializer_list<uint32_t> code, bool share, bool pair = false) {
+    Arena arena;
+    x86_64::MachineIR ir(&arena);
+    const GuestAddr end = ToGuestAddr(code.begin()) + code.size() * sizeof(uint32_t);
+    HeavyOptimizerFrontend frontend(&ir, ToGuestAddr(code.begin()));
+    SemanticsPlayer player(&frontend);
+    Decoder decoder(&player);
+    while (frontend.GetInsnAddr() < end) {
+      frontend.StartInsn();
+      auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
+      ASSERT_TRUE(frontend.success());
+      frontend.IncrementInsnAddr(size);
+    }
+    frontend.Finalize(end);
+    MachineReg bases[2];
+    GuestAddr pcs[2] = {};
+    unsigned count = 0;
+    for (auto* bb : ir.bb_list()) {
+      for (auto* insn : bb->insn_list()) {
+        const auto* recovery = insn->recovery_bb();
+        if (!recovery) continue;
+        ASSERT_LT(count, 2u);
+        ASSERT_TRUE(recovery->is_recovery());
+        const auto* exit = recovery->insn_list().back();
+        ASSERT_EQ(exit->opcode(), kMachineOpPseudoJump);
+        pcs[count] = static_cast<const PseudoJump*>(exit)->target();
+        const auto opcode = insn->opcode();
+        const bool store = opcode == kMachineOpMovqMemBaseDispReg ||
+                           opcode == kMachineOpMovwMemBaseDispReg ||
+                           opcode == kMachineOpMovbMemBaseDispReg;
+        bases[count++] = insn->RegAt(store ? 0 : 1);
+      }
+    }
+    ASSERT_EQ(count, 2u);
+    // SplitBasicBlock can place the first access after the second in the list.
+    if (pcs[0] > pcs[1]) std::swap(pcs[0], pcs[1]);
+    EXPECT_EQ(pcs[0], end - (pair ? 4 : 8));
+    EXPECT_EQ(pcs[1], end - 4);
+    EXPECT_EQ(bases[0] == bases[1], share);
+  };
+  constexpr uint32_t save = OrrRegX(1, 31, 0);  // MOV X1, X0
+  constexpr uint32_t load = LdrXuoff(0, 0, 0);
+  constexpr uint32_t store = StrXuoff(2, 1, 0);
+  check({save, load, store}, true);
+  check({LdrXuoff(3, 1, 1), store}, true);
+  check({LdrhWuoff(3, 1, 1), StrbWuoff(2, 1, 0)}, true);
+  check({LdrbWuoff(3, 1, 0), StrhWuoff(2, 1, 1)}, true);
+  check({LdrbWuoff(1, 1, 0), StrhWuoff(2, 1, 1)}, false);
+  check({LdpX(1, 2, 1, 1)}, true, true);
+  check({StpX(1, 2, 1, 0)}, true, true);
+  check({save & 0x7fffffffu, load, store}, false);  // MOV W1, W0
+  check({save, LdrXuoff(1, 0, 0), store}, false);   // Saved address overwritten.
+  check({load, StrXuoff(2, 0, 0)}, false);          // Load advances the base.
+  check({CbzX(3, 8), save, load, store}, false);    // Jump past the MOV.
+  check({CbzX(3, 12), save, load, store}, false);   // Jump directly to STR.
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, ReverseTaggedLinksKeepsOriginalPointers) {
+  static const uint32_t code[] = {
+      OrrRegX(1, 31, 0),  // MOV X1, X0
+      LdrXuoff(0, 0, 0),
+      StrXuoff(2, 1, 0),
+      OrrRegX(2, 31, 1),  // MOV X2, X1
+      CbnzX(0, -16),
+  };
+  uint64_t links[3];
+  const uint64_t first = ToGuestAddr(&links[0]) | (0xa1ULL << 56);
+  const uint64_t second = ToGuestAddr(&links[1]) | (0xb2ULL << 56);
+  const uint64_t third = ToGuestAddr(&links[2]) | (0xc3ULL << 56);
+  links[0] = second;
+  links[1] = third;
+  links[2] = 0;
+  state_.cpu.x[0] = first;
+  state_.cpu.x[2] = 0;
+  state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagNegative;
+  const GuestAddr end = ToGuestAddr(code) + sizeof(code);
+  ASSERT_EQ(RunRegion(&state_, code, end), end);
+  EXPECT_EQ(links[0], 0u);
+  EXPECT_EQ(links[1], first);
+  EXPECT_EQ(links[2], second);
+  EXPECT_EQ(state_.cpu.x[0], 0u);
+  EXPECT_EQ(state_.cpu.x[1], third);
+  EXPECT_EQ(state_.cpu.x[2], third);
+  EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagNegative);
 }
 
 // A multi-instruction region exercising GenCode's CheckMachineIR: LDR; ADD; then

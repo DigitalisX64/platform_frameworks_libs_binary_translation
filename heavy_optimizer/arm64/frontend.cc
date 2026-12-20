@@ -2851,6 +2851,312 @@ void HeavyOptimizerFrontend::StartInsn() {
   branch_targets_[GetInsnAddr()] = builder_.GetMachineInsnPosition();
 }
 
+namespace {
+
+// An integer memory access ending a recovery split. Require the exact
+// ApplyTbi sequence so the saved address is a fresh, full-width vreg.
+struct MaskedAccess {
+  MachineInsnList::iterator limit;
+  MachineReg base;
+  MachineInsn* access;
+  int base_operand;
+};
+
+std::optional<MaskedAccess> MatchMaskedAccess(MachineBasicBlock* bb) {
+  auto& insns = bb->insn_list();
+  if (bb->is_recovery() || insns.size() < 4 || insns.back()->opcode() != kMachineOpPseudoBranch) {
+    return std::nullopt;
+  }
+  auto it = std::prev(insns.end(), 2);
+  auto* access = *it;
+  const auto* recovery = access->recovery_bb();
+  if (!recovery || !recovery->is_recovery() || bb->out_edges().size() != 2) return std::nullopt;
+  const auto* next = static_cast<const PseudoBranch*>(insns.back())->then_bb();
+  const auto* a = bb->out_edges()[0]->dst();
+  const auto* b = bb->out_edges()[1]->dst();
+  if (next == recovery || !((a == next && b == recovery) || (b == next && a == recovery))) {
+    return std::nullopt;
+  }
+  int operand;
+  switch (access->opcode()) {
+    case kMachineOpMovqRegMemBaseDisp:
+    case kMachineOpMovlRegMemBaseDisp:
+    case kMachineOpMovsxblRegMemBaseDisp:
+    case kMachineOpMovsxbqRegMemBaseDisp:
+    case kMachineOpMovsxlqRegMemBaseDisp:
+    case kMachineOpMovsxwlRegMemBaseDisp:
+    case kMachineOpMovsxwqRegMemBaseDisp:
+    case kMachineOpMovzxblRegMemBaseDisp:
+    case kMachineOpMovzxwlRegMemBaseDisp:
+      operand = 1;
+      break;
+    case kMachineOpMovqMemBaseDispReg:
+    case kMachineOpMovlMemBaseDispReg:
+    case kMachineOpMovwMemBaseDispReg:
+    case kMachineOpMovbMemBaseDispReg:
+      operand = 0;
+      break;
+    default:
+      return std::nullopt;
+  }
+  const auto* mask = *--it;
+  const auto* limit = *--it;
+  // ApplyTbi emits BZHI on BMI2 hosts and a 64-bit copy followed by a
+  // pair of destructive shifts on older hosts. Never share a guest vreg
+  // that the shifts themselves may have overwritten.
+  if (mask->opcode() == kMachineOpBzhiqRegRegReg) {
+    if (mask->RegAt(0) != access->RegAt(operand) || limit->opcode() != kMachineOpMovqRegImm ||
+        limit->RegAt(0) != mask->RegAt(2) || x86_64::AsMachineInsnX86_64(limit)->imm() != 56) {
+      return std::nullopt;
+    }
+    return MaskedAccess{it, mask->RegAt(1), access, operand};
+  }
+  if (mask->opcode() != kMachineOpShrqRegImm || limit->opcode() != kMachineOpShlqRegImm ||
+      it == insns.begin() || mask->RegAt(0) != access->RegAt(operand) ||
+      limit->RegAt(0) != mask->RegAt(0) || x86_64::AsMachineInsnX86_64(limit)->imm() != 8 ||
+      x86_64::AsMachineInsnX86_64(mask)->imm() != 8) {
+    return std::nullopt;
+  }
+  const auto* copy = *--it;
+  if (copy->opcode() != kMachineOpPseudoCopy || copy->RegAt(0) != mask->RegAt(0) ||
+      copy->RegAt(0) == copy->RegAt(1) || copy->RegKindAt(0).RegClass() != &x86_64::kGeneralReg64) {
+    return std::nullopt;
+  }
+  return MaskedAccess{it, copy->RegAt(1), access, operand};
+}
+
+// A pair uses the very same base vreg twice. For separate accesses,
+// recognize a load followed by another access via the same guest register
+// or a full-width copy made immediately before that load. Only the load's
+// result may be committed between them, and not to the second base.
+bool SamePointer(const MaskedAccess& first,
+                 MachineInsnList::iterator first_begin,
+                 const MaskedAccess& second,
+                 MachineInsnList::iterator second_begin) {
+  if (second_begin == second.limit) return first.base == second.base;
+  if (first.base_operand != 1 || first_begin == first.limit) return false;
+  auto get = [](const MachineInsn* insn) {
+    return insn->opcode() == kMachineOpMovqRegMemBaseDisp &&
+           insn->RegAt(1) == x86_64::kMachineRegRBP;
+  };
+  auto put = [](const MachineInsn* insn) {
+    return insn->opcode() == kMachineOpMovqMemBaseDispReg &&
+           insn->RegAt(0) == x86_64::kMachineRegRBP;
+  };
+  auto slot = [](const MachineInsn* insn) { return x86_64::AsMachineInsnX86_64(insn)->disp(); };
+  auto a = std::prev(first.limit);
+  if (!get(*a) || (*a)->RegAt(0) != first.base) return false;
+  auto b = second_begin;
+  if (put(*b)) {
+    if ((*b)->RegAt(1) != first.access->RegAt(0) || ++b == second.limit) return false;
+  }
+  if (!get(*b) || (*b)->RegAt(0) != second.base) return false;
+  if (b != second_begin && slot(*second_begin) == slot(*b)) return false;
+  // A store may read its data from a register or XZR after reading its base.
+  auto data = std::next(b);
+  if (data != second.limit && (second.base_operand != 0 || std::next(data) != second.limit ||
+                               (!get(*data) && (*data)->opcode() != kMachineOpMovqRegImm) ||
+                               (*data)->RegAt(0) != second.access->RegAt(1))) {
+    return false;
+  }
+  if (slot(*a) == slot(*b)) return true;
+  // MOV Xsaved, Xbase is GET + PUT. A W-register move also has MOVL
+  // between them and cannot establish that the full pointers are equal.
+  if (a == first_begin) return false;
+  auto save = std::prev(a);
+  if (!put(*save) || slot(*save) != slot(*b) || save == first_begin) return false;
+  auto src = std::prev(save);
+  return get(*src) && slot(*src) == slot(*a) && (*src)->RegAt(0) == (*save)->RegAt(1);
+}
+
+void ReuseMaskedAddresses(x86_64::MachineIR* ir) {
+  for (auto* bb : ir->bb_list()) {
+    if (bb == ir->bb_list().front() || bb->in_edges().size() != 1) continue;
+    auto second = MatchMaskedAccess(bb);
+    if (!second) continue;
+    auto* pred = bb->in_edges().front()->src();
+    if (pred == bb) continue;
+    auto first = MatchMaskedAccess(pred);
+    if (!first || static_cast<const PseudoBranch*>(pred->insn_list().back())->then_bb() != bb ||
+        !SamePointer(*first, pred->insn_list().begin(), *second, bb->insn_list().begin())) {
+      continue;
+    }
+    // Preserve both faulting instructions and their recovery edges. The
+    // backend removes the second mask and its inputs only if now unused.
+    second->access->SetRegAt(second->base_operand, first->access->RegAt(first->base_operand));
+  }
+}
+
+// Prove that the unsigned bound in CMP fits in the positive signed range.
+// The frontend reads the right operand just before CMP. For register bounds,
+// require the successful continuation of a zero-extending load whose result
+// was written to precisely that slot and hasn't since been overwritten.
+bool HasNonnegativeBound(x86_64::MachineIR* ir,
+                         MachineBasicBlock* bb,
+                         MachineInsnList::iterator cmp) {
+  const auto opcode = (*cmp)->opcode();
+  if (opcode == kMachineOpCmpqRegImm || opcode == kMachineOpCmplRegImm) {
+    // CMN #n is lowered to CMP #-n. Exclude sign-extended immediates.
+    const auto imm = x86_64::AsMachineInsnX86_64(*cmp)->imm();
+    return imm > 0 && imm <= 0x7fff'ffff;
+  }
+  if ((opcode != kMachineOpCmpqRegReg && opcode != kMachineOpCmplRegReg) ||
+      bb == ir->bb_list().front() || bb->in_edges().size() != 1 || bb->insn_list().size() < 5) {
+    return false;
+  }
+  auto* pred = bb->in_edges().front()->src();
+  auto load = MatchMaskedAccess(pred);
+  if (!load || static_cast<const PseudoBranch*>(pred->insn_list().back())->then_bb() != bb) return false;
+  const auto op = load->access->opcode();
+  if (op != kMachineOpMovzxblRegMemBaseDisp && op != kMachineOpMovzxwlRegMemBaseDisp &&
+      !(op == kMachineOpMovlRegMemBaseDisp && opcode == kMachineOpCmpqRegReg)) {
+    return false;
+  }
+  auto get = std::prev(cmp);
+  const auto* put = bb->insn_list().front();
+  if (put->opcode() != kMachineOpMovqMemBaseDispReg || put->RegAt(0) != x86_64::kMachineRegRBP ||
+      put->RegAt(1) != load->access->RegAt(0) || (*get)->opcode() != kMachineOpMovqRegMemBaseDisp ||
+      (*get)->RegAt(1) != x86_64::kMachineRegRBP || (*get)->RegAt(0) != (*cmp)->RegAt(1)) {
+    return false;
+  }
+  const int64_t slot = x86_64::AsMachineInsnX86_64(put)->disp();
+  if (slot != x86_64::AsMachineInsnX86_64(*get)->disp() ||
+      slot - offsetof(ThreadState, cpu.x) > sizeof(CPUState::x) - sizeof(uint64_t)) {
+    return false;
+  }
+  for (auto it = std::next(bb->insn_list().begin()); it != get; ++it) {
+    const auto* insn = *it;
+    if (!insn->has_side_effects()) continue;
+    if (insn->opcode() != kMachineOpMovqMemBaseDispReg ||
+        insn->RegAt(0) != x86_64::kMachineRegRBP || insn->recovery_bb() || insn->recovery_pc()) {
+      return false;
+    }
+    const int64_t disp = static_cast<int32_t>(x86_64::AsMachineInsnX86_64(insn)->disp());
+    if (disp < slot + 8 && disp + 8 > slot) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+// On the unsigned-below edge, 0 <= lhs < rhs <= INT_MAX. Subtraction
+// therefore sets N alone. Keep CMP adjacent to Jcc and only capture flags
+// on the other edge. Repeat the read-only CMP there so no host FLAGS lifetime
+// crosses a block boundary.
+void HeavyOptimizerFrontend::FoldUnsignedCompareNZCV() {
+  auto* ir = builder_.ir();
+  for (const auto& fused : fused_cond_branches_) {
+    if (!fused.tail.is_sub ||
+        (fused.cond != Decoder::Condition::kCc && fused.cond != Decoder::Condition::kCs)) {
+      continue;
+    }
+    auto* below = fused.then_bb;
+    auto* other = fused.else_bb;
+    if (fused.cond == Decoder::Condition::kCs) std::swap(below, other);
+    // A separate entry for a jump to B.cond uses the incoming guest flags.
+    if (below->in_edges().size() != 1 || other->in_edges().size() != 1) continue;
+    auto* bb = below->in_edges().front()->src();
+    if (bb != other->in_edges().front()->src()) continue;
+    auto& list = bb->insn_list();
+    if (list.size() < 3 || list.back()->opcode() != kMachineOpPseudoCondBranch) continue;
+    auto read = std::prev(list.end(), 2);
+    auto cmp = std::prev(read);
+    auto* branch = static_cast<const PseudoCondBranch*>(list.back());
+    if (branch->cond() != fused.tail.host_cond || branch->then_bb() != fused.then_bb ||
+        branch->else_bb() != fused.else_bb || branch->RegAt(0) != fused.tail.host_flags ||
+        (*read)->opcode() != kMachineOpPseudoReadFlags ||
+        (*read)->RegAt(0) != fused.tail.raw || (*read)->RegAt(1) != fused.tail.host_flags ||
+        !HasNonnegativeBound(ir, bb, cmp) || (*cmp)->has_side_effects() ||
+        (*cmp)->RegAt((*cmp)->NumRegOperands() - 1) != fused.tail.host_flags) {
+      continue;
+    }
+    // EmitNZCVStoreTail emitted AND, XOR, MOVW on both edges. Retain the
+    // ordinary MOVW so the context passes can still track the guest flags.
+    auto& save = below->insn_list();
+    if (save.size() < 3 || save.front()->opcode() != kMachineOpAndlRegImm ||
+        (*std::next(save.begin()))->opcode() != kMachineOpXorlRegImm ||
+        !IsNZCVStore(*std::next(save.begin(), 2)) ||
+        (*std::next(save.begin(), 2))->RegAt(1) != fused.tail.raw) {
+      continue;
+    }
+    save.pop_front();
+    save.front() = ir->NewInsn<x86_64::MovlRegImm>(fused.tail.raw, CPUState::kFlagNegative);
+    auto& rest = other->insn_list();
+    rest.splice(rest.begin(), list, read);
+    auto* repeat = ir->CloneInstruction(*cmp);
+    rest.push_front(repeat);
+    // Keeping CMP inputs live into the slow arm can force a separate GET
+    // even when the hot comparison uses a folded memory operand. Recreate
+    // adjacent guest-register reads locally. Only read the private GPR
+    // slots, never the guest load that supplied the bound. No instruction
+    // between the GETs and the branch can have changed these slots.
+    if (repeat->opcode() != kMachineOpCmplRegReg && repeat->opcode() != kMachineOpCmpqRegReg) {
+      continue;
+    }
+    auto it = cmp;
+    for (int i = 1; i >= 0 && it != list.begin(); --i) {
+      auto* get = *--it;
+      if (get->opcode() != kMachineOpMovqRegMemBaseDisp || get->has_side_effects() ||
+          get->RegAt(1) != x86_64::kMachineRegRBP || get->RegAt(0) != (*cmp)->RegAt(i) ||
+          x86_64::AsMachineInsnX86_64(get)->disp() - offsetof(ThreadState, cpu.x) >
+              sizeof(CPUState::x) - sizeof(uint64_t)) {
+        break;
+      }
+      auto* reload = ir->CloneInstruction(get);
+      auto local = ir->AllocVReg();
+      reload->SetRegAt(0, local);
+      repeat->SetRegAt(i, local);
+      rest.push_front(reload);
+    }
+  }
+}
+
+// Only ordinary integer operations and guest GPR transfers are safe between a
+// delayed compare and its original position. In particular, do not cross a
+// guest memory access, a FLAGS consumer or a write to either captured input.
+static bool CanDelayCompareAcross(const MachineInsn* op, const MachineInsn* cmp, MachineReg raw) {
+  if (op->recovery_bb() || op->recovery_pc()) return false;
+  switch (op->opcode()) {
+    case kMachineOpMovqRegMemBaseDisp:
+    case kMachineOpMovqMemBaseDispReg: {
+      const int base = op->opcode() == kMachineOpMovqRegMemBaseDisp ? 1 : 0;
+      const auto disp = x86_64::AsMachineInsnX86_64(op)->disp();
+      if (op->RegAt(base) != x86_64::kMachineRegRBP ||
+          disp - offsetof(ThreadState, cpu.x) > sizeof(CPUState::x) - sizeof(uint64_t)) {
+        return false;
+      }
+      break;
+    }
+    case kMachineOpPseudoCopy:
+    case kMachineOpMovlRegReg:
+    case kMachineOpMovqRegImm:
+    case kMachineOpAddlRegImm:
+    case kMachineOpAddqRegImm:
+    case kMachineOpAddlRegReg:
+    case kMachineOpAddqRegReg:
+    case kMachineOpImullRegReg:
+    case kMachineOpImulqRegReg:
+    case kMachineOpShrlRegImm:
+    case kMachineOpShrqRegImm:
+    case kMachineOpAndlRegImm:
+    case kMachineOpAndqRegReg:
+      break;
+    default:
+      return false;
+  }
+  for (int i = 0; i < op->NumRegOperands(); ++i) {
+    if (op->RegAt(i) == raw) return false;
+    if (op->RegKindAt(i).IsInput() && (op->RegAt(i) == x86_64::kMachineRegFLAGS ||
+                                       op->RegKindAt(i).RegClass()->IsSubsetOf(&x86_64::kFLAGS)))
+      return false;
+    if (!op->RegKindAt(i).IsDef()) continue;
+    for (int j = 0; j < cmp->NumRegOperands(); ++j) {
+      if (cmp->RegKindAt(j).IsInput() && op->RegAt(i) == cmp->RegAt(j)) return false;
+    }
+  }
+  return true;
+}
+
 void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
   // Make sure the last basic block isn't empty before fixing iterators in
   // branch_targets.
@@ -2883,6 +3189,69 @@ void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
   }
 
   ResolveJumps();
+  FuseCondSelects();
+  FoldUnsignedCompareNZCV();
+  // A B.EQ/B.NE separated from CMP/TST by integer arithmetic could not use
+  // the host flags at decode time. Direct entries have now split the blocks,
+  // so a matching setter in this same block dominates the entire gap.
+  using HostCond = x86_64::Assembler::Condition;
+  for (auto* bb : builder_.ir()->bb_list()) {
+    auto& list = bb->insn_list();
+    if (list.size() < 8 || list.back()->opcode() != kMachineOpPseudoCondBranch ||
+        bb->out_edges().size() != 2)
+      continue;
+    auto* branch = static_cast<PseudoCondBranch*>(list.back());
+    auto test = std::prev(list.end(), 2);
+    auto load = std::prev(test);
+    if ((*test)->opcode() != kMachineOpTestwRegImm ||
+        x86_64::AsMachineInsnX86_64(*test)->imm() != CPUState::kFlagZero ||
+        (*load)->opcode() != kMachineOpMovwRegMemBaseDisp ||
+        (*load)->RegAt(1) != x86_64::kMachineRegRBP ||
+        x86_64::AsMachineInsnX86_64(*load)->disp() != offsetof(ThreadState, cpu.flags) ||
+        (*load)->RegAt(0) != (*test)->RegAt(0) || (*test)->RegAt(1) != branch->RegAt(0) ||
+        (branch->cond() != HostCond::kZero && branch->cond() != HostCond::kNotZero))
+      continue;
+    auto store = std::prev(load);
+    size_t gap = 0;
+    while (store != list.begin() && !IsNZCVStore(*store) && gap < kMaxNZCVGapInsns) {
+      --store;
+      ++gap;
+    }
+    if (!gap || store == list.begin() || !IsNZCVStore(*store)) continue;
+    auto read = store;
+    auto cond =
+        branch->cond() == HostCond::kZero ? Decoder::Condition::kNe : Decoder::Condition::kEq;
+    auto tail = MatchNZCVStoreTail(cond, list.begin(), read);
+    if (!tail || read == list.begin() || tail->host_flags != branch->RegAt(0)) continue;
+    auto cmp = std::prev(read);
+    const auto opcode = (*cmp)->opcode();
+    if (opcode != kMachineOpCmpqRegReg && opcode != kMachineOpCmplRegReg &&
+        opcode != kMachineOpCmpqRegImm && opcode != kMachineOpCmplRegImm &&
+        opcode != kMachineOpTestqRegReg && opcode != kMachineOpTestlRegReg)
+      continue;
+    if ((*cmp)->RegAt((*cmp)->NumRegOperands() - 1) != tail->host_flags ||
+        !std::all_of(std::next(store), load, [&](const MachineInsn* op) {
+          return CanDelayCompareAcross(op, *cmp, tail->raw);
+        }))
+      continue;
+    auto* left = bb->out_edges()[0]->dst();
+    auto* right = bb->out_edges()[1]->dst();
+    if (left == bb || right == bb || left == builder_.ir()->bb_list().front() ||
+        right == builder_.ir()->bb_list().front() || left->in_edges().size() != 1 ||
+        right->in_edges().size() != 1)
+      continue;
+    // Keep the exact NZCV packing on both exits. The compare's inputs remain
+    // live in vregs from their original reads, even if a guest slot changes.
+    for (auto it = store; it != read; --it) {
+      left->insn_list().push_front(builder_.ir()->CloneInstruction(*it));
+    }
+    right->insn_list().splice(right->insn_list().begin(), list, std::next(read), std::next(store));
+    list.splice(load, list, cmp, std::next(read));
+    list.erase(load, std::next(test));
+    branch->set_cond(tail->host_cond);
+  }
+  // ResolveJumps has exposed all direct entries that could bypass the mask or MOV.
+  ReuseMaskedAddresses(builder_.ir());
 }
 
 // ---------------------------------------------------------------------------
