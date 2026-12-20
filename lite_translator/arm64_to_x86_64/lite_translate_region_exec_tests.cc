@@ -4794,6 +4794,43 @@ constexpr uint32_t CselX(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t cond) {
          (static_cast<uint32_t>(cond) << 12) | (rn << 5) | rd;
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, CselSingleFlagAliasesAndZeroRegisters) {
+  constexpr uint64_t kLeft = 0x1234567880000005ULL;
+  constexpr uint64_t kRight = 0xabcd1234ffffffffULL;
+  constexpr uint32_t kWForm = 0x7fffffffu;  // Clear sf in the X encodings.
+  for (uint8_t cond = kCondEQ; cond <= kCondVC; ++cond) {
+    const uint32_t code[] = {
+        CselX(0, 0, 1, cond) & kWForm,     // Rd == Rn, discard high bits on either path.
+        CsincX(2, 1, 2, cond),             // Rd == Rm, add may change host flags.
+        CsinvX(3, 31, 31, cond),           // XZR as both inputs.
+        CsnegX(4, 4, 4, cond) & kWForm,    // Rd == Rn == Rm.
+        CsincX(5, 31, 31, cond) & kWForm,  // WZR as both inputs.
+        CselX(31, 3, 4, cond),             // Discarded result must not change SP.
+    };
+    for (unsigned nzcv = 0; nzcv < 16; ++nzcv) {
+      SCOPED_TRACE(::testing::Message() << "cond=" << unsigned(cond) << " nzcv=" << nzcv);
+      const bool n = nzcv & 8, z = nzcv & 4, c = nzcv & 2, v = nzcv & 1;
+      const bool conditions[] = {z, !z, c, !c, n, !n, v, !v};
+      const bool take = conditions[cond];
+      const uint16_t flags = (n ? CPUState::kFlagNegative : 0) | (z ? CPUState::kFlagZero : 0) |
+                             (c ? CPUState::kFlagCarry : 0) | (v ? CPUState::kFlagOverflow : 0);
+      state_.cpu.flags = flags;
+      state_.cpu.sp = 0x7000000000ULL;
+      state_.cpu.x[0] = state_.cpu.x[2] = state_.cpu.x[4] = kLeft;
+      state_.cpu.x[1] = kRight;
+      ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+      EXPECT_EQ(state_.cpu.x[0], static_cast<uint32_t>(take ? kLeft : kRight));
+      EXPECT_EQ(state_.cpu.x[1], kRight);
+      EXPECT_EQ(state_.cpu.x[2], take ? kRight : kLeft + 1);
+      EXPECT_EQ(state_.cpu.x[3], take ? 0ULL : ~uint64_t{0});
+      EXPECT_EQ(state_.cpu.x[4], static_cast<uint32_t>(take ? kLeft : -kLeft));
+      EXPECT_EQ(state_.cpu.x[5], take ? 0u : 1u);
+      EXPECT_EQ(state_.cpu.sp, 0x7000000000ULL);
+      EXPECT_EQ(state_.cpu.flags, flags);
+    }
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, CselEqTrue) {
   // CMP X0, #5 with X0=5 -> Z=1 -> CSEL EQ selects src1 (X1=100).
   static const uint32_t code[] = {

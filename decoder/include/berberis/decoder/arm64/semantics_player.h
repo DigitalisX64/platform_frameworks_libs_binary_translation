@@ -36,6 +36,12 @@ class SemanticsPlayer {
   void AddSubImm(const typename Decoder::AddSubImmArgs& args) {
     // Rn=31 means SP for ADD/SUB (immediate).
     Register src = GetRegOrSp(args.src);
+    if constexpr (requires { listener_->CompareImm(args.is_64bit, src, args.imm); }) {
+      if (args.is_sub && args.set_flags && args.dst == 31) {
+        listener_->CompareImm(args.is_64bit, src, args.imm);
+        return;
+      }
+    }
     Register result = listener_->AddSubImm(args.is_sub, args.set_flags, args.is_64bit,
                                            src, args.imm);
     if (args.set_flags) {
@@ -58,6 +64,12 @@ class SemanticsPlayer {
 
   void LogicalImm(const typename Decoder::LogicalImmArgs& args) {
     Register src = GetRegOrZero(args.src);
+    if constexpr (requires { listener_->TestBits(args.is_64bit, src, args.imm); }) {
+      if (args.opcode == Decoder::LogicalImmOpcode::kAnds && args.dst == 31) {
+        listener_->TestBits(args.is_64bit, src, args.imm);
+        return;
+      }
+    }
     Register result = listener_->LogicalImm(args.opcode, args.is_64bit, src, args.imm);
     if (args.opcode == Decoder::LogicalImmOpcode::kAnds) {
       // ANDS: Rd=31 means ZR (write flags only).
@@ -285,6 +297,13 @@ class SemanticsPlayer {
   void AddSubShiftedReg(const typename Decoder::AddSubShiftedRegArgs& args) {
     Register src1 = GetRegOrZero(args.src1);
     Register src2 = GetRegOrZero(args.src2);
+    if constexpr (requires { listener_->CompareReg(args.is_64bit, src1, src2); }) {
+      if (args.is_sub && args.set_flags && args.dst == 31 && args.shift_amount == 0 &&
+          args.shift_type != Decoder::ShiftType::kRor) {
+        listener_->CompareReg(args.is_64bit, src1, src2);
+        return;
+      }
+    }
     Register result = listener_->AddSubShiftedReg(args.is_sub, args.set_flags, args.is_64bit,
                                                   src1, src2, args.shift_type,
                                                   args.shift_amount);

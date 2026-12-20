@@ -17,6 +17,9 @@
 #ifndef BERBERIS_BACKEND_X86_64_VREG_BIT_SET_H_
 #define BERBERIS_BACKEND_X86_64_VREG_BIT_SET_H_
 
+// region digitalis
+#include <algorithm>
+// endregion
 #include <cstddef>
 
 #include "berberis/backend/x86_64/machine_ir.h"
@@ -32,7 +35,10 @@ class VRegBitSet {
 
   void Set(MachineReg reg) { bit_set_[reg.GetVRegIndex()] = true; }
   void Reset(MachineReg reg) { bit_set_[reg.GetVRegIndex()] = false; }
-  void Clear() { bit_set_.clear(); }
+  // region digitalis
+  // void Clear() { bit_set_.clear(); }
+  void Clear() { std::fill(bit_set_.begin(), bit_set_.end(), false); }
+  // endregion
   size_t Size() const { return bit_set_.size(); }
 
   bool operator[](MachineReg reg) const { return bit_set_[reg.GetVRegIndex()]; }

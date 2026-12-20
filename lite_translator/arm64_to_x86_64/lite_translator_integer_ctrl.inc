@@ -987,6 +987,7 @@
                               Register src1, Register src2, Decoder::Condition cond) {
     // Prepare result = src2 (false case), then apply opcode transformation.
     Register result = AllocTempReg();
+    if (!success()) return no_register;
     if (is_64bit) {
       as_.Movq(result, src2);
     } else {
@@ -1018,6 +1019,26 @@
           as_.Negl(result);
         }
         break;
+    }
+
+    // EQ/NE, CS/CC, MI/PL and VS/VC test one saved NZCV bit. The low
+    // condition bit inverts the test. Emit TEST after the false-case
+    // arithmetic so that CMOV reads its flags, even for CSINC and CSNEG.
+    if (cond <= Decoder::Condition::kVc) {
+      constexpr uint16_t kMasks[] = {CPUState::kFlagZero,
+                                     CPUState::kFlagCarry,
+                                     CPUState::kFlagNegative,
+                                     CPUState::kFlagOverflow};
+      const auto code = static_cast<uint8_t>(cond);
+      const auto cc = (code & 1) ? Condition::kZero : Condition::kNotZero;
+      as_.Testw({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.flags)},
+                static_cast<int16_t>(kMasks[code >> 1]));
+      if (is_64bit) {
+        as_.Cmovq(cc, result, src1);
+      } else {
+        as_.Cmovl(cc, result, src1);
+      }
+      return result;
     }
 
     // Evaluate condition: if TRUE, overwrite result with src1. Jump over the

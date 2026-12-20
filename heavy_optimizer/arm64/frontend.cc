@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 
 #include "berberis/assembler/x86_64.h"
 #include "berberis/backend/common/machine_ir.h"
@@ -372,83 +373,82 @@ Register HeavyOptimizerFrontend::EmitArmCondPredicate(Decoder::Condition cond) {
   return flags;
 }
 
-// Branch to then_bb when `cond` is met, else_bb otherwise. Rather than building
-// the 0/1 predicate EmitArmCondPredicate returns, test the NZCV word directly:
-// one TEST for a single-flag condition, AND+CMP for HI/LS, and for the
-// signed conditions fold N^V into bit 15 with (flags << 15) ^ flags, which
-// leaves Z at bit 14 untouched (the shifted-in bits are zero). The flags are
-// loaded with MovwRegOp for the same loop-optimizer reason as in
-// EmitArmCondPredicate; its upper bits are stale, but no mask used here reaches
-// above bit 15, so they need no clearing.
-void HeavyOptimizerFrontend::EmitCondBranch(Decoder::Condition cond,
-                                            MachineBasicBlock* then_bb,
-                                            MachineBasicBlock* else_bb) {
+// Set host FLAGS for either a branch or a conditional move. As in
+// EmitArmCondPredicate the loop optimizer needs a 16-bit load of cpu.flags.
+// Every mask below ignores the stale upper bits of the host register.
+static x86_64::Assembler::Condition EmitHostCondition(
+    x86_64::MachineIRBuilder& builder,
+    HeavyOptimizerFrontend::Decoder::Condition cond,
+    Register host_flags) {
+  using Cond = HeavyOptimizerFrontend::Decoder::Condition;
   using HostCond = x86_64::Assembler::Condition;
-  const int32_t flags_disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags));
-  Register flags =
-      std::get<0>(Gen<x86_64::MovwRegOp>({.base = x86_64::kMachineRegRBP, .disp = flags_disp}));
+  Register flags = builder.ir()->AllocVReg();
+  builder.Gen<x86_64::MovwRegOp>(flags,
+                                 {.base = x86_64::kMachineRegRBP,
+                                  .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags))});
 
-  auto test = [&](Register r, int32_t mask) -> Register {
-    return std::get<0>(Gen<x86_64::TestlRegImm>(r, mask));
+  auto test = [&](Register r, int32_t mask) {
+    // cpu.flags is stored as a word. A TESTL here can fold into a
+    // 32-bit memory read following that 16-bit store, blocking store
+    // forwarding. These predicates use ZF only, and all masks fit in 16 bits.
+    builder.Gen<x86_64::TestwRegImm>(r, static_cast<int16_t>(mask), host_flags);
   };
-  // Bit 15 = N^V, bit 14 = Z.
+  // Fold N^V into bit 15 without disturbing Z at bit 14.
   auto fold_n_xor_v = [&]() -> Register {
-    Register r = std::get<0>(Gen<x86_64::MovlRegReg>(flags));
-    r = std::get<0>(Gen<x86_64::ShllRegImm, kNoSSA>(r, int8_t{kFlagNegativeBit - kFlagOverflowBit}));
-    return std::get<0>(Gen<x86_64::XorlRegReg, kNoSSA>(r, flags));
+    Register r = builder.ir()->AllocVReg();
+    builder.Gen<x86_64::MovlRegReg>(r, flags);
+    builder.Gen<x86_64::ShllRegImm>(
+        r, int8_t{kFlagNegativeBit - kFlagOverflowBit}, host_flags);
+    builder.Gen<x86_64::XorlRegReg>(r, flags, host_flags);
+    return r;
   };
   constexpr int32_t kN = int32_t{1} << kFlagNegativeBit;
   constexpr int32_t kZ = int32_t{1} << kFlagZeroBit;
   constexpr int32_t kC = int32_t{1} << kFlagCarryBit;
   constexpr int32_t kV = int32_t{1} << kFlagOverflowBit;
-
-  Register host_flags;
-  HostCond taken;
   switch (cond) {
-    case Decoder::Condition::kEq:  // Z==1
-    case Decoder::Condition::kNe:  // Z==0
-      host_flags = test(flags, kZ);
-      taken = cond == Decoder::Condition::kEq ? HostCond::kNotZero : HostCond::kZero;
-      break;
-    case Decoder::Condition::kCs:  // C==1
-    case Decoder::Condition::kCc:  // C==0
-      host_flags = test(flags, kC);
-      taken = cond == Decoder::Condition::kCs ? HostCond::kNotZero : HostCond::kZero;
-      break;
-    case Decoder::Condition::kMi:  // N==1
-    case Decoder::Condition::kPl:  // N==0
-      host_flags = test(flags, kN);
-      taken = cond == Decoder::Condition::kMi ? HostCond::kNotZero : HostCond::kZero;
-      break;
-    case Decoder::Condition::kVs:  // V==1
-    case Decoder::Condition::kVc:  // V==0
-      host_flags = test(flags, kV);
-      taken = cond == Decoder::Condition::kVs ? HostCond::kNotZero : HostCond::kZero;
-      break;
-    case Decoder::Condition::kHi:    // C==1 && Z==0
-    case Decoder::Condition::kLs: {  // C==0 || Z==1
-      Register cz = std::get<0>(Gen<x86_64::AndlRegImm, kNoSSA>(flags, kC | kZ));
-      host_flags = std::get<0>(Gen<x86_64::CmplRegImm>(cz, kC));
-      taken = cond == Decoder::Condition::kHi ? HostCond::kEqual : HostCond::kNotEqual;
-      break;
-    }
-    case Decoder::Condition::kGe:  // N==V
-    case Decoder::Condition::kLt:  // N!=V
-      host_flags = test(fold_n_xor_v(), kN);
-      taken = cond == Decoder::Condition::kLt ? HostCond::kNotZero : HostCond::kZero;
-      break;
-    case Decoder::Condition::kGt:  // Z==0 && N==V
-    case Decoder::Condition::kLe:  // Z==1 || N!=V
-      host_flags = test(fold_n_xor_v(), kN | kZ);
-      taken = cond == Decoder::Condition::kLe ? HostCond::kNotZero : HostCond::kZero;
-      break;
-    case Decoder::Condition::kAl:
-    case Decoder::Condition::kNv:
-      // Unconditional: handled by the caller; never reached.
-      CHECK(false);
-      return;
+    case Cond::kEq:
+    case Cond::kNe:
+      test(flags, kZ);
+      return cond == Cond::kEq ? HostCond::kNotZero : HostCond::kZero;
+    case Cond::kCs:
+    case Cond::kCc:
+      test(flags, kC);
+      return cond == Cond::kCs ? HostCond::kNotZero : HostCond::kZero;
+    case Cond::kMi:
+    case Cond::kPl:
+      test(flags, kN);
+      return cond == Cond::kMi ? HostCond::kNotZero : HostCond::kZero;
+    case Cond::kVs:
+    case Cond::kVc:
+      test(flags, kV);
+      return cond == Cond::kVs ? HostCond::kNotZero : HostCond::kZero;
+    case Cond::kHi:
+    case Cond::kLs:
+      builder.Gen<x86_64::AndlRegImm>(flags, kC | kZ, host_flags);
+      builder.Gen<x86_64::CmplRegImm>(flags, kC, host_flags);
+      return cond == Cond::kHi ? HostCond::kEqual : HostCond::kNotEqual;
+    case Cond::kGe:
+    case Cond::kLt:
+      test(fold_n_xor_v(), kN);
+      return cond == Cond::kLt ? HostCond::kNotZero : HostCond::kZero;
+    case Cond::kGt:
+    case Cond::kLe:
+      test(fold_n_xor_v(), kN | kZ);
+      return cond == Cond::kLe ? HostCond::kNotZero : HostCond::kZero;
+    case Cond::kAl:
+    case Cond::kNv:
+      break;  // Unconditional: handled by the caller.
   }
-  builder_.Gen<PseudoCondBranch>(taken, then_bb, else_bb, host_flags);
+  CHECK(false);
+  return HostCond::kZero;
+}
+
+void HeavyOptimizerFrontend::EmitCondBranch(Decoder::Condition cond,
+                                            MachineBasicBlock* then_bb,
+                                            MachineBasicBlock* else_bb) {
+  auto taken = EmitHostCondition(builder_, cond, GetFlagsRegister());
+  builder_.Gen<PseudoCondBranch>(taken, then_bb, else_bb, GetFlagsRegister());
 }
 
 // B.cond (conditional). AL/NV are unconditional. Otherwise split into a taken
@@ -545,7 +545,48 @@ std::optional<HeavyOptimizerFrontend::NZCVStoreTail> HeavyOptimizerFrontend::Tak
   }
   tail_insns[num_tail_insns++] = store;
   auto store_it = it;
-  Register raw = store->RegAt(1);
+  auto tail = MatchNZCVStoreTail(cond, insns.begin(), it);
+  if (!tail) {
+    return std::nullopt;
+  }
+  auto read_it = it;
+  // The guest instructions of the gap start right after the store or a gap
+  // instruction. Point the ones at the store (to be erased) at the
+  // ReadFlags, and find where the gap starts: a jump into it cannot
+  // reach the B.cond's host flags (AddFusedCondBranchEntries).
+  GuestAddr gap_begin = GetInsnAddr();
+  auto in_tail = [&](const MachineInsnPosition& pos) {
+    if (pos.first != builder_.bb() || !pos.second.has_value()) {
+      return false;
+    }
+    const MachineInsn* insn = *pos.second.value();
+    return std::find(tail_insns.begin(), tail_insns.begin() + num_tail_insns, insn) !=
+           tail_insns.begin() + num_tail_insns;
+  };
+  for (auto target_it = branch_targets_.lower_bound(GetInsnAddr());
+       target_it != branch_targets_.begin();) {
+    --target_it;
+    if (!in_tail(target_it->second)) {
+      break;
+    }
+    if (target_it->second.second.value() == store_it) {
+      target_it->second.second = read_it;
+    }
+    gap_begin = target_it->first;
+  }
+
+  insns.erase(std::next(read_it), std::next(store_it));
+  tail->gap_begin = gap_begin;
+  return tail;
+}
+
+std::optional<HeavyOptimizerFrontend::NZCVStoreTail> HeavyOptimizerFrontend::MatchNZCVStoreTail(
+    Decoder::Condition cond,
+    MachineInsnList::iterator begin,
+    MachineInsnList::iterator& it) {
+  using HostCond = x86_64::Assembler::Condition;
+  auto previous = [&]() -> const MachineInsn* { return it == begin ? nullptr : *--it; };
+  Register raw = (*it)->RegAt(1);
 
   const MachineInsn* insn = previous();
   bool is_sub = false;
@@ -621,35 +662,7 @@ std::optional<HeavyOptimizerFrontend::NZCVStoreTail> HeavyOptimizerFrontend::Tak
       return std::nullopt;
   }
 
-  auto read_it = std::prev(and_it);
-  // The guest instructions of the gap start right after the store or a gap
-  // instruction. Point the ones at the store (to be erased) at the
-  // PseudoReadFlags, and find where the gap starts: a jump into it cannot
-  // reach the B.cond's host flags (AddFusedCondBranchEntries).
-  GuestAddr gap_begin = GetInsnAddr();
-  auto in_tail = [&](const MachineInsnPosition& pos) {
-    if (pos.first != builder_.bb() || !pos.second.has_value()) {
-      return false;
-    }
-    const MachineInsn* insn = *pos.second.value();
-    return std::find(tail_insns.begin(), tail_insns.begin() + num_tail_insns, insn) !=
-           tail_insns.begin() + num_tail_insns;
-  };
-  for (auto target_it = branch_targets_.lower_bound(GetInsnAddr());
-       target_it != branch_targets_.begin();) {
-    --target_it;
-    if (!in_tail(target_it->second)) {
-      break;
-    }
-    if (target_it->second.second.value() == store_it) {
-      target_it->second.second = read_it;
-    }
-    gap_begin = target_it->first;
-  }
-
-  Register host_flags = read->RegAt(1);
-  insns.erase(and_it, std::next(store_it));
-  return NZCVStoreTail{raw, host_flags, is_sub, host_cond, gap_begin};
+  return NZCVStoreTail{raw, read->RegAt(1), is_sub, host_cond, /*gap_begin=*/0};
 }
 
 bool HeavyOptimizerFrontend::IsNZCVStore(const MachineInsn* insn) {
@@ -681,14 +694,26 @@ bool HeavyOptimizerFrontend::IsNZCVGapInsn(const MachineInsn* insn) {
   if (!uses_thread_state) {
     return true;
   }
+  // Only accept a simple [RBP + disp] access. Unused displacement fields
+  // are uninitialized, and indexed or additional addresses need more analysis.
+  auto mem_base_index = [](MachineOpcode opcode, size_t mem_idx) -> std::pair<bool, bool> {
+    int info = opcode >> (kLowMachineOpcodeBits + mem_idx * 2);
+    return {info & 1, info & 2};
+  };
+  auto [base, index] = mem_base_index(insn->opcode(), 0);
+  if (!base || index) {
+    return false;
+  }
+  for (size_t operand = 1; operand < 3; ++operand) {
+    auto [extra_base, extra_index] = mem_base_index(insn->opcode(), operand);
+    if (extra_base || extra_index) {
+      return false;
+    }
+  }
   // Any access of up to 32 bytes that could overlap the 16-bit cpu.flags.
   const int64_t flags_disp = offsetof(ThreadState, cpu.flags);
-  auto overlaps = [&](uint32_t disp) {
-    int64_t offset = static_cast<int32_t>(disp);
-    return offset > flags_disp - 32 && offset < flags_disp + 2;
-  };
-  const auto* x86_insn = x86_64::AsMachineInsnX86_64(insn);
-  return !overlaps(x86_insn->disp()) && !overlaps(x86_insn->disp2());
+  const int64_t offset = static_cast<int32_t>(x86_64::AsMachineInsnX86_64(insn)->disp());
+  return offset <= flags_disp - 32 || offset >= flags_disp + 2;
 }
 
 void HeavyOptimizerFrontend::EmitNZCVStoreTail(const NZCVStoreTail& tail) {
@@ -845,81 +870,84 @@ Register HeavyOptimizerFrontend::ConditionalSelect(Decoder::ConditionalSelectOpc
     return AllocTempReg();
   }
 
-  // The false case = transform(src2), and the true case = src1, each produced
-  // into a fresh 64-bit-wide value (a 32-bit op clears the upper half, matching
-  // ARM64 W-write semantics). They are funneled into a single `result` vreg via
-  // PseudoCopy so that, after the conditional overwrite, `result` holds the
-  // selected operand on every control-flow edge.
-  auto width_adjust = [&](Register r) -> Register {
-    if (is_64bit) {
-      return Copy(r);
-    }
-    return std::get<0>(Gen<x86_64::MovlRegReg>(r));
+  // All false-case transforms commute with truncation to 32 bits. Select
+  // at full width and zero-extend once, even if the CMOV was not taken.
+  auto finish = [&](Register value) -> Register {
+    return is_64bit ? value : std::get<0>(Gen<x86_64::MovlRegReg>(value));
   };
+  if (cond == Decoder::Condition::kAl || cond == Decoder::Condition::kNv) {
+    return finish(src1);
+  }
 
-  Register false_val;
+  Register result;
   switch (opcode) {
     case Decoder::ConditionalSelectOpcode::kCsel:
-      false_val = width_adjust(src2);
+      result = Copy(src2);
       break;
-    case Decoder::ConditionalSelectOpcode::kCsinc:
-      false_val = width_adjust(src2);
-      if (is_64bit) {
-        false_val = std::get<0>(Gen<x86_64::AddqRegImm, kNoSSA>(false_val, int32_t{1}));
+    case Decoder::ConditionalSelectOpcode::kCsinc: {
+      // ADD would destroy the preceding comparison's FLAGS before CMOV.
+      // LEA wraps identically and has no memory access. For CSET and other
+      // XZR/WZR forms the decoder just materialized zero for src2.
+      const auto& list = builder_.bb()->insn_list();
+      if (!list.empty() && list.back()->opcode() == kMachineOpMovqRegImm &&
+          list.back()->RegAt(0) == src2 && x86_64::AsMachineInsnX86_64(list.back())->imm() == 0) {
+        result = GetImm(1);
       } else {
-        false_val = std::get<0>(Gen<x86_64::AddlRegImm, kNoSSA>(false_val, int32_t{1}));
-      }
-      break;
-    case Decoder::ConditionalSelectOpcode::kCsinv:
-      // ~src2. The heavy IR has only a 64-bit NOT; the 32-bit case re-clears the
-      // upper half with a 32-bit mov afterwards.
-      false_val = Copy(src2);
-      false_val = std::get<0>(Gen<x86_64::NotqReg, kNoSSA>(false_val));
-      if (!is_64bit) {
-        false_val = std::get<0>(Gen<x86_64::MovlRegReg>(false_val));
-      }
-      break;
-    case Decoder::ConditionalSelectOpcode::kCsneg: {
-      // -src2 = 0 - src2 (the heavy IR has no Neg op). The l-suffix subtract
-      // zero-extends the 32-bit result.
-      Register zero = std::get<0>(Gen<x86_64::MovqRegImm>(int64_t{0}));
-      if (is_64bit) {
-        false_val = std::get<0>(Gen<x86_64::SubqRegReg, kNoSSA>(zero, src2));
-      } else {
-        false_val = std::get<0>(Gen<x86_64::SublRegReg, kNoSSA>(zero, src2));
+        result = std::get<0>(Gen<x86_64::LeaqRegOp>({.base = src2, .disp = 1}));
       }
       break;
     }
+    case Decoder::ConditionalSelectOpcode::kCsinv:
+      result = std::get<0>(Gen<x86_64::NotqReg, kNoSSA>(Copy(src2)));
+      break;
+    case Decoder::ConditionalSelectOpcode::kCsneg:
+      result = std::get<0>(Gen<x86_64::SubqRegReg, kNoSSA>(GetImm(0), src2));
+      break;
   }
 
-  Register result = AllocTempReg();
-  builder_.Gen<PseudoCopy>(result, false_val, 8);
+  // The transform may clobber host FLAGS, so test the guest NZCV last.
+  auto& insns = builder_.bb()->insn_list();
+  auto transform = std::prev(insns.end());
+  auto taken = EmitHostCondition(builder_, cond, GetFlagsRegister());
+  builder_.Gen<x86_64::CmovqRegReg>(taken, result, src1, GetFlagsRegister());
+  cond_selects_.push_back({GetInsnAddr(), cond, std::next(transform), std::prev(insns.end())});
+  return finish(result);
+}
 
-  // AL/NV: always select src1 (unconditional). No branch needed.
-  if (cond == Decoder::Condition::kAl || cond == Decoder::Condition::kNv) {
-    builder_.Gen<PseudoCopy>(result, width_adjust(src1), 8);
-    return result;
+void HeavyOptimizerFrontend::FuseCondSelects() {
+  for (const auto& select : cond_selects_) {
+    // ResolveJumps splits at direct entries. A select at the start of a
+    // block must use the saved NZCV, even when the previous guest op was CMP.
+    const auto& [bb, start] = branch_targets_.at(select.addr);
+    if (!bb || *start == bb->insn_list().begin()) {
+      continue;
+    }
+    auto& insns = bb->insn_list();
+    auto read = std::prev(*start);
+    // SUBS/ADDS/ANDS with a real destination commit their GPR after NZCV.
+    // Keep that write before the select's reads, even for aliased operands.
+    if (read != insns.begin() && (*read)->opcode() == kMachineOpMovqMemBaseDispReg &&
+        (*read)->RegAt(0) == x86_64::kMachineRegRBP && IsNZCVGapInsn(*read) &&
+        x86_64::AsMachineInsnX86_64(*read)->disp() - offsetof(ThreadState, cpu.x) <=
+            sizeof(CPUState::x) - sizeof(uint64_t)) {
+      --read;
+    }
+    if (!IsNZCVStore(*read) || !std::all_of(*start, select.predicate, IsNZCVGapInsn)) {
+      continue;
+    }
+    auto after_store = std::next(read);
+    auto tail = MatchNZCVStoreTail(select.cond, insns.begin(), read);
+    if (!tail) {
+      continue;
+    }
+    // CMOV leaves FLAGS intact. Move the complete NZCV write after it so
+    // subsequent readers and exits see the same flags as before.
+    auto* cmov = x86_64::AsMachineInsnX86_64(*select.cmov);
+    cmov->set_cond(tail->host_cond);
+    cmov->SetRegAt(2, tail->host_flags);
+    insns.erase(select.predicate, select.cmov);
+    insns.splice(std::next(select.cmov), insns, read, after_store);
   }
-
-  // Conditionally overwrite result with src1 when the condition holds. then_bb
-  // does the overwrite; both paths fall into merge_bb. result is the same vreg
-  // written on both edges, so its value after merge_bb is the selected operand.
-  auto* ir = builder_.ir();
-  auto* cur_bb = builder_.bb();
-  MachineBasicBlock* then_bb = ir->NewBasicBlock();
-  MachineBasicBlock* merge_bb = ir->NewBasicBlock();
-  ir->AddEdge(cur_bb, then_bb);
-  ir->AddEdge(cur_bb, merge_bb);
-
-  EmitCondBranch(cond, then_bb, merge_bb);
-
-  builder_.StartBasicBlock(then_bb);
-  builder_.Gen<PseudoCopy>(result, width_adjust(src1), 8);
-  ir->AddEdge(then_bb, merge_bb);
-  builder_.Gen<PseudoBranch>(merge_bb);
-
-  builder_.StartBasicBlock(merge_bb);
-  return result;
 }
 
 // UDIV Xd/Wd, Xn/Wn, Xm/Wm. ARM division never traps: if the divisor is 0 the
@@ -2785,6 +2813,17 @@ void HeavyOptimizerFrontend::UpdateBranchTargetsAfterSplit(GuestAddr addr,
                                                            MachineBasicBlock* new_bb) {
   auto map_it = branch_targets_.find(addr);
   CHECK(map_it != branch_targets_.end());
+  // Earlier guest instructions that emit nothing (e.g. NOP) can share the
+  // split point. Their iterators moved to new_bb too. Compare the instructions,
+  // since iterators on opposite sides of the split now belong to different lists.
+  while (map_it != branch_targets_.begin()) {
+    auto previous = std::prev(map_it);
+    const auto& [bb, position] = previous->second;
+    if (bb != old_bb || !position || **position != new_bb->insn_list().front()) {
+      break;
+    }
+    map_it = previous;
+  }
   while (map_it != branch_targets_.end() && map_it->second.first == old_bb) {
     map_it->second.first = new_bb;
     map_it++;

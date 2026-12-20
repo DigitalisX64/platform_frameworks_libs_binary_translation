@@ -184,6 +184,12 @@ class MachineInsnX86_64 : public MachineInsn {
 
   uint64_t imm() const { return x86_64_insn_info_.imm_; }
 
+  // region digitalis
+  void set_disp2(uint32_t disp2) { x86_64_insn_info_.disp2_ = disp2; }
+
+  void set_cond(Assembler::Condition cond) { x86_64_insn_info_.cond_ = cond; }
+  // endregion
+
  protected:
   explicit MachineInsnX86_64(const MachineInsnX86_64& other)
       : MachineInsn(other, x86_64_insn_info_.regs_), x86_64_insn_info_(other.x86_64_insn_info_) {}
@@ -200,10 +206,6 @@ class MachineInsnX86_64 : public MachineInsn {
   void set_scale2(Assembler::ScaleFactor scale2) { x86_64_insn_info_.scale2_ = scale2; }
 
   void set_disp(uint32_t disp) { x86_64_insn_info_.disp_ = disp; }
-
-  void set_disp2(uint32_t disp2) { x86_64_insn_info_.disp2_ = disp2; }
-
-  void set_cond(Assembler::Condition cond) { x86_64_insn_info_.cond_ = cond; }
 
   void set_imm(uint64_t imm) { x86_64_insn_info_.imm_ = imm; }
 

@@ -3954,6 +3954,236 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, LoadAddThenBailRegion) {
 // a CMP (SUBS to XZR), then runs the conditional select and asserts X3.
 //
 
+// Inspect the frontend before the backend can forward context loads. Only
+// the direct branch target needs a reload. CSET needs no LEA either.
+TEST_F(Arm64HeavyOptimizerFrontendTest, CselReusesLocalFlags) {
+  static const uint32_t code[] = {
+      AndsImmX(31, 0, 0, 0),
+      CselX(3, 1, 2, kCondEQ),
+      CmpImmX(0, 1),
+      CselX(4, 1, 2, kCondHI),
+      CmpImmX(0, 1),
+      CsincX(5, 1, 2, kCondNE),
+      SubsRegW(2, 0, 1),
+      CsincX(2, 1, 2, kCondGE) & 0x7fff'ffffu,
+      AndsImmX(7, 0, 0, 7),
+      CsincX(8, 31, 31, kCondNE),
+      CbzX(0, 8),
+      CmpImmX(0, 1),
+      CselX(6, 1, 2, kCondEQ),
+  };
+  Arena arena;
+  x86_64::MachineIR ir(&arena);
+  HeavyOptimizerFrontend frontend(&ir, ToGuestAddr(code));
+  SemanticsPlayer player(&frontend);
+  Decoder decoder(&player);
+  while (frontend.GetInsnAddr() < ToGuestAddr(code) + sizeof(code)) {
+    frontend.StartInsn();
+    auto size = decoder.Decode(ToHostAddr<const uint16_t>(frontend.GetInsnAddr()));
+    ASSERT_TRUE(frontend.success());
+    frontend.IncrementInsnAddr(size);
+  }
+  // A MOVQ load has only one address. Poison its unused second displacement
+  // to ensure the fusion check never treats that field as an NZCV access.
+  for (auto* bb : ir.bb_list()) {
+    for (auto* insn : bb->insn_list()) {
+      if (insn->opcode() == kMachineOpMovqRegMemBaseDisp) {
+        x86_64::AsMachineInsnX86_64(insn)->set_disp2(offsetof(ThreadState, cpu.flags));
+      }
+    }
+  }
+  frontend.Finalize(frontend.GetInsnAddr());
+  int loads = 0;
+  int stores = 0;
+  int increments = 0;
+  for (auto* bb : ir.bb_list()) {
+    for (auto* insn : bb->insn_list()) {
+      loads += insn->opcode() == kMachineOpMovwRegMemBaseDisp;
+      stores += insn->opcode() == kMachineOpMovwMemBaseDispReg;
+      increments += insn->opcode() == kMachineOpLeaqRegMemBaseDisp;
+    }
+  }
+  EXPECT_EQ(loads, 1);
+  EXPECT_EQ(stores, 6);
+  EXPECT_EQ(increments, 2);
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, CsincReadsWritebackAndPreservesNZCV) {
+  const FlagSetterCase setters[] = {
+      {SubsRegX(2, 0, 1), true, FlagSetterCase::kSub},
+      {SubsRegW(2, 0, 1), false, FlagSetterCase::kSub},
+      {AddsRegW(2, 0, 1), false, FlagSetterCase::kAdd},
+      {AndsRegX(2, 0, 1), true, FlagSetterCase::kAnd},
+  };
+  const uint64_t values[] = {0, 1, 0x7fff'ffff, 0x8000'0000, UINT32_MAX, 1ULL << 63, UINT64_MAX};
+  for (const auto& setter : setters) {
+    const uint32_t encoding_mask = setter.is_64bit ? UINT32_MAX : 0x7fff'ffffu;
+    const uint64_t mask = setter.is_64bit ? UINT64_MAX : UINT32_MAX;
+    for (uint8_t cond = kCondEQ; cond < kCondAL; ++cond) {
+      const uint32_t code[] = {setter.insn, CsincX(2, 3, 2, cond) & encoding_mask};
+      const GuestAddr end = ToGuestAddr(code) + sizeof(code);
+      MachineCode mc;
+      auto [stop, ok, n] =
+          HeavyOptimizeRegion(ToGuestAddr(code), &mc, HeavyOptimizeParams{.end_pc = end});
+      ASSERT_TRUE(ok);
+      ASSERT_EQ(stop, end);
+      ASSERT_EQ(n, 2u);
+      ScopedExecRegion exec(&mc);
+      for (uint64_t a : values) {
+        for (uint64_t b : values) {
+          state_.cpu.insn_addr = ToGuestAddr(code);
+          state_.cpu.x[0] = a;
+          state_.cpu.x[1] = b;
+          state_.cpu.x[2] = 42;
+          state_.cpu.x[3] = 0xaaaa'bbbb'cccc'ddddULL;
+          TestingRunGeneratedCode(&state_, exec.get(), end);
+          const uint64_t result = setter.op == FlagSetterCase::kSub   ? a - b
+                                  : setter.op == FlagSetterCase::kAdd ? a + b
+                                                                      : a & b;
+          const uint16_t nzcv = ExpectedNZCV(setter, a, b);
+          const bool take = ArmConditionHolds(cond,
+                                              nzcv & CPUState::kFlagNegative,
+                                              nzcv & CPUState::kFlagZero,
+                                              nzcv & CPUState::kFlagCarry,
+                                              nzcv & CPUState::kFlagOverflow);
+          EXPECT_EQ(state_.cpu.x[2], (take ? state_.cpu.x[3] : result + 1) & mask);
+          EXPECT_EQ(state_.cpu.flags, nzcv);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, CsetDirectEntryUsesIncomingFlags) {
+  static const uint32_t code[] = {
+      CbzX(0, 8),
+      AndsImmX(1, 0, 0, 7),
+      CsincX(3, 31, 31, kCondNE),  // CSET X3, EQ
+  };
+  const GuestAddr end = ToGuestAddr(code) + sizeof(code);
+  for (uint64_t x : {0u, 1u, 256u}) {
+    state_.cpu.x[0] = x;
+    state_.cpu.x[1] = 42;
+    state_.cpu.flags = CPUState::kFlagCarry;
+    ASSERT_EQ(RunRegion(&state_, code, end), end);
+    EXPECT_EQ(state_.cpu.x[1], x == 0 ? 42 : (x & 255));
+    EXPECT_EQ(state_.cpu.x[3], x == 256 ? 1u : 0u);
+    const uint16_t nzcv = x == 0 ? CPUState::kFlagCarry : x == 256 ? CPUState::kFlagZero : 0;
+    EXPECT_EQ(state_.cpu.flags, nzcv);
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, CselPreservesTstAndCmpFlags) {
+  static const uint32_t code[] = {
+      AndsImmX(31, 0, 0, 0),
+      CselX(3, 1, 2, kCondEQ),
+      CmpImmX(0, 1),
+      CselX(4, 1, 2, kCondHI),
+      CselX(5, 1, 2, kCondCS),
+  };
+  GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
+  for (uint64_t x = 0; x <= 2; ++x) {
+    state_.cpu.x[0] = x;
+    state_.cpu.x[1] = 11;
+    state_.cpu.x[2] = 22;
+    ASSERT_EQ(RunRegion(&state_, code, end_pc), end_pc);
+    EXPECT_EQ(state_.cpu.x[3], (x & 1) ? 22u : 11u);
+    EXPECT_EQ(state_.cpu.x[4], x > 1 ? 11u : 22u);
+    EXPECT_EQ(state_.cpu.x[5], x >= 1 ? 11u : 22u);
+    EXPECT_EQ(state_.cpu.flags,
+              (x == 0 ? CPUState::kFlagNegative : CPUState::kFlagCarry) |
+                  (x == 1 ? CPUState::kFlagZero : 0));
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, JumpDirectlyToCselUsesSavedFlags) {
+  static const uint32_t code[] = {CbzX(0, 8), CmpImmX(0, 1), CselX(3, 1, 2, kCondEQ)};
+  GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
+  for (uint64_t x = 0; x <= 1; ++x) {
+    state_.cpu.x[0] = x;
+    state_.cpu.x[1] = 11;
+    state_.cpu.x[2] = 22;
+    state_.cpu.flags = CPUState::kFlagNegative;
+    ASSERT_EQ(RunRegion(&state_, code, end_pc), end_pc);
+    EXPECT_EQ(state_.cpu.x[3], x == 0 ? 22u : 11u);
+    EXPECT_EQ(state_.cpu.flags,
+              x == 0 ? CPUState::kFlagNegative : CPUState::kFlagZero | CPUState::kFlagCarry);
+  }
+}
+
+// Resolve the jump to CSEL first, then the jump to the NOPs sharing its
+// first host instruction. Both entries must skip CMP and use the incoming NZCV.
+TEST_F(Arm64HeavyOptimizerFrontendTest, JumpToNopsAndCselShareSplitPoint) {
+  static const uint32_t code[] = {
+      CbzX(0, 20), CbzX(1, 8), CmpImmX(2, 1), 0xd503201f, 0xd503201f, CselX(3, 4, 5, kCondEQ)};
+  GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
+  for (int path = 0; path < 3; ++path) {
+    state_.cpu.x[0] = path != 0;
+    state_.cpu.x[1] = path != 1;
+    state_.cpu.x[2] = 1;
+    state_.cpu.x[4] = 11;
+    state_.cpu.x[5] = 22;
+    state_.cpu.flags = CPUState::kFlagNegative;
+    ASSERT_EQ(RunRegion(&state_, code, end_pc), end_pc);
+    EXPECT_EQ(state_.cpu.x[3], path == 2 ? 11u : 22u);
+    EXPECT_EQ(state_.cpu.flags,
+              path == 2 ? CPUState::kFlagZero | CPUState::kFlagCarry : CPUState::kFlagNegative);
+  }
+}
+
+// One region per condition, exercised with every NZCV combination. High
+// input bits are nonzero and the W-form increment wraps to zero. CSET and
+// CSETM aliases exercise XZR, and the final selections overwrite a source.
+TEST_F(Arm64HeavyOptimizerFrontendTest, CselFamilyAllConditionsAllFlags) {
+  constexpr uint32_t kWMask = 0x7fffffffu;  // Clear sf in the X-form encoding.
+  constexpr uint64_t a = 0x9876543287654321ULL;
+  constexpr uint64_t b = 0x55aa55aaffffffffULL;
+  for (uint8_t cond = 0; cond < 16; ++cond) {
+    const uint32_t code[] = {CselX(3, 1, 2, cond),
+                             CsincX(4, 1, 2, cond),
+                             CsinvX(5, 1, 2, cond),
+                             CsnegX(6, 1, 2, cond),
+                             CselX(7, 1, 2, cond) & kWMask,
+                             CsincX(8, 1, 2, cond) & kWMask,
+                             CsinvX(9, 1, 2, cond) & kWMask,
+                             CsnegX(10, 1, 2, cond) & kWMask,
+                             CsincX(11, 31, 31, cond),
+                             CsinvX(12, 31, 31, cond),
+                             CselX(1, 1, 2, cond) & kWMask,
+                             CsnegX(2, 31, 2, cond)};
+    GuestAddr end_pc = ToGuestAddr(code) + sizeof(code);
+    MachineCode mc;
+    auto [stop, ok, count] =
+        HeavyOptimizeRegion(ToGuestAddr(code), &mc, HeavyOptimizeParams{.end_pc = end_pc});
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(stop, end_pc);
+    ASSERT_EQ(count, sizeof(code) / sizeof(code[0]));
+    ScopedExecRegion exec(&mc);
+    for (uint8_t nzcv = 0; nzcv < 16; ++nzcv) {
+      SCOPED_TRACE(::testing::Message() << "cond=" << int{cond} << " nzcv=" << int{nzcv});
+      bool n = nzcv & 8, z = nzcv & 4, c = nzcv & 2, v = nzcv & 1;
+      bool take = cond >= kCondAL || ArmConditionHolds(cond, n, z, c, v);
+      uint16_t flags = (n ? CPUState::kFlagNegative : 0) | (z ? CPUState::kFlagZero : 0) |
+                       (c ? CPUState::kFlagCarry : 0) | (v ? CPUState::kFlagOverflow : 0);
+      state_.cpu.flags = flags;
+      state_.cpu.x[1] = a;
+      state_.cpu.x[2] = b;
+      state_.cpu.insn_addr = ToGuestAddr(code);
+      TestingRunGeneratedCode(&state_, exec.get(), end_pc);
+      EXPECT_EQ(state_.cpu.flags, flags);
+      const uint64_t expected[] = {take ? a : b, take ? a : b + 1, take ? a : ~b, take ? a : 0 - b};
+      for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(state_.cpu.x[3 + i], expected[i]);
+        EXPECT_EQ(state_.cpu.x[7 + i], static_cast<uint32_t>(expected[i]));
+      }
+      EXPECT_EQ(state_.cpu.x[11], take ? 0u : 1u);
+      EXPECT_EQ(state_.cpu.x[12], take ? uint64_t{0} : ~uint64_t{0});
+      EXPECT_EQ(state_.cpu.x[1], static_cast<uint32_t>(expected[0]));
+      EXPECT_EQ(state_.cpu.x[2], take ? uint64_t{0} : 0 - b);
+    }
+  }
+}
+
 // CSEL EQ, condition met: X0==5, CMP X0,#5 -> Z=1, CSEL selects X1 (true case).
 TEST_F(Arm64HeavyOptimizerFrontendTest, CselEqTaken) {
   static const uint32_t code[] = {
