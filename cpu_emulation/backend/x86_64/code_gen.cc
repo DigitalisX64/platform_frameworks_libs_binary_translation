@@ -118,6 +118,9 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
       UseVexThreeOperandForms(machine_ir);
     }
     UseLeaForCopiedAdds(machine_ir);
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    ForwardSingleUseCopies(machine_ir);
+#endif
     // endregion
   }
 
@@ -131,6 +134,12 @@ void GenCode(MachineIR* machine_ir, MachineCode* machine_code, const GenCodePara
     x86_64::RemoveForwarderBlocks(machine_ir);
     // region digitalis
     PlaceBlocksBeforeBranchTargets(machine_ir);
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    // Context optimization reorders blocks into reverse postorder. Restore
+    // fall-through across loads/stores after the last layout change, keeping
+    // every explicit recovery edge and the faulting guest PC intact.
+    MoveColdBlocksToEnd(machine_ir);
+#endif
     // endregion
   }
 

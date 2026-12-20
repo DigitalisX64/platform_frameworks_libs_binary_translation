@@ -24,6 +24,82 @@
 
 namespace berberis::x86_64 {
 
+// region digitalis
+// ARM64 mixes two-address updates and SSA operations. Once LEA and VEX
+// selection have made inputs read-only, fold local full-width copies into
+// those inputs without globally renaming mutable registers.
+void ForwardSingleUseCopies(MachineIR* ir) {
+  ArenaVector<unsigned> refs(ir->NumVReg(), 0, ir->arena());
+  for (auto* bb : ir->bb_list()) {
+    for (MachineReg reg : bb->live_out()) {
+      if (reg.IsVReg()) ++refs[reg.GetVRegIndex()];
+    }
+    for (auto* insn : bb->insn_list()) {
+      for (int i = 0; i < insn->NumRegOperands(); ++i) {
+        MachineReg reg = insn->RegAt(i);
+        if (reg.IsVReg()) ++refs[reg.GetVRegIndex()];
+      }
+    }
+  }
+
+  for (auto* bb : ir->bb_list()) {
+    auto& insns = bb->insn_list();
+    for (auto it = insns.begin(); it != insns.end();) {
+      auto* copy = *it;
+      if (copy->opcode() != kMachineOpCopy) {
+        ++it;
+        continue;
+      }
+      MachineReg src = copy->RegAt(1);
+      MachineReg dst = copy->RegAt(0);
+      auto* cls = copy->RegKindAt(0).RegClass();
+      if (!dst.IsVReg() || !src.IsVReg() || dst == src || refs[dst.GetVRegIndex()] != 2 ||
+          (cls != &kGeneralReg64 && cls != &kXmmReg)) {
+        ++it;
+        continue;
+      }
+
+      // Look through a short run of copies, but never cross a redefinition,
+      // a different register class, an early clobber, or a block boundary.
+      auto next = it;
+      bool folded = false;
+      for (int n = 0; n < 4 && ++next != insns.end(); ++n) {
+        auto* op = *next;
+        int input = -1;
+        bool conflict = false;
+        for (int i = 0; i < op->NumRegOperands(); ++i) {
+          auto kind = op->RegKindAt(i);
+          if (op->RegAt(i) == src && kind.IsDef()) conflict = true;
+          if (op->RegAt(i) == dst) {
+            // VecReg128 and XmmReg have separate descriptors for the same
+            // physical registers. Check both the allowed set and the width.
+            if (kind.IsInput() && !kind.IsDef() && kind.RegClass()->HasSameRegs(cls) &&
+                kind.RegClass()->RegSize() == cls->RegSize()) {
+              input = i;
+            } else {
+              conflict = true;
+            }
+          }
+        }
+        if (conflict) break;
+        if (input >= 0) {
+          op->SetRegAt(input, src);
+          folded = true;
+          break;
+        }
+        if (op->opcode() != kMachineOpCopy) break;
+      }
+      // The only reference to src removed is replaced by the new one.
+      if (folded) {
+        it = insns.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+}
+// endregion
+
 MachineReg RenameCopyUsesMap::Get(MachineReg reg) const {
   MachineReg renamed = RenameDataForReg(reg).renamed;
   if (renamed == kInvalidMachineReg) {

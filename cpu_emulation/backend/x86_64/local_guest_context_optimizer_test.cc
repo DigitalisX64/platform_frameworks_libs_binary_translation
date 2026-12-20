@@ -108,6 +108,68 @@ TEST(MachineIRLocalGuestContextOptimizer, UnmapPredecessorReg) {
   ASSERT_FALSE(IsOffsetMappedToReg(GetThreadStateRegOffset(0), mem_reg_map, reg1));
 }
 
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+TEST(MachineIRLocalGuestContextOptimizer, RedefinitionInvalidatesEveryAliasAndAllowsRemapping) {
+  Arena arena;
+  x86_64::MachineIR machine_ir(&arena);
+  x86_64::MachineIRBuilder builder(&machine_ir);
+  auto* bb = machine_ir.NewBasicBlock();
+  auto reg = machine_ir.AllocVReg();
+  auto reload = machine_ir.AllocVReg();
+  builder.StartBasicBlock(bb);
+  builder.GenGet(reg, GetThreadStateRegOffset(0));
+  builder.GenPut(GetThreadStateRegOffset(1), reg);
+  builder.GenPutImm(GetThreadStateRegOffset(2), 17);
+  builder.GenPut(GetThreadStateRegOffset(3), reg);
+  builder.Gen<x86_64::XorqRegReg, x86_64::kNoSSA>(reg, reg, x86_64::kMachineRegFLAGS);
+  builder.GenGet(reload, GetThreadStateRegOffset(0));
+  builder.GenGet(machine_ir.AllocVReg(), GetThreadStateRegOffset(0));
+  builder.Gen<Jump>(kNullGuestAddr);
+
+  x86_64::LocalGuestContextOptimizer optimizer(&machine_ir, {});
+  optimizer.RemoveLocalGuestContextAccesses();
+  ASSERT_EQ(x86_64::CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
+  const auto& map = optimizer.GetMemRegUsageMapForTesting();
+  ASSERT_TRUE(IsOffsetMappedToReg(GetThreadStateRegOffset(0), map, reload));
+  EXPECT_FALSE(map[GetThreadStateRegOffset(1)].has_value());
+  EXPECT_FALSE(map[GetThreadStateRegOffset(3)].has_value());
+  EXPECT_EQ((*std::next(bb->insn_list().begin(), 6))->opcode(), kMachineOpCopy);
+  optimizer.UnmapOlderThan(8, x86_64::RegType::kGeneral);
+  EXPECT_FALSE(map[GetThreadStateRegOffset(0)].has_value());
+  EXPECT_TRUE(map[GetThreadStateRegOffset(2)].has_value());
+}
+#endif
+
+TEST(MachineIRLocalGuestContextOptimizer, UnmapAcrossBlocksAfterRepeatedStore) {
+  Arena arena;
+  x86_64::MachineIR machine_ir(&arena);
+  x86_64::MachineIRBuilder builder(&machine_ir);
+  auto* bb0 = machine_ir.NewBasicBlock();
+  auto* bb1 = machine_ir.NewBasicBlock();
+  machine_ir.AddEdge(bb0, bb1);
+  auto reg = machine_ir.AllocVReg();
+  builder.StartBasicBlock(bb0);
+  builder.GenPutImm(GetThreadStateRegOffset(0), 17);
+  builder.GenPut(GetThreadStateRegOffset(0), reg);
+  builder.GenPutImm(GetThreadStateRegOffset(1), 5);
+  builder.Gen<Branch>(bb1);
+
+  builder.StartBasicBlock(bb1);
+  builder.GenGet(machine_ir.AllocVReg(), GetThreadStateRegOffset(0));
+  builder.Gen<Jump>(kNullGuestAddr);
+
+  x86_64::LocalGuestContextOptimizer optimizer(&machine_ir, {});
+  optimizer.RemoveLocalGuestContextAccesses();
+  ASSERT_EQ(x86_64::CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
+  const auto& map = optimizer.GetMemRegUsageMapForTesting();
+  EXPECT_FALSE(map[GetThreadStateRegOffset(1)].has_value());
+  ASSERT_TRUE(IsOffsetMappedToReg(GetThreadStateRegOffset(0), map, reg));
+  optimizer.UnmapOlderThan(2, x86_64::RegType::kGeneral);
+  EXPECT_FALSE(map[GetThreadStateRegOffset(0)].has_value());
+}
+// endregion
+
 TEST(MachineIRLocalGuestContextOptimizer, RemoveReadAfterWrite) {
   Arena arena;
   x86_64::MachineIR machine_ir(&arena);
@@ -437,14 +499,26 @@ TEST(MachineIRLocalGuestContextOptimizer, LimitRegisters) {
   builder.GenGet(machine_ir.AllocVReg(), GetThreadStateRegOffset(1));
 
   if (DoesCpuStateHaveDedicatedSimdRegs()) {
-    builder.GenGet(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(5));
-    builder.GenGet(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(2));
-    builder.GenGet(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(5));
-    builder.GenGet(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(2));
+    // region digitalis
+    // builder.GenGet(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(5));
+    // builder.GenGet(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(2));
+    // builder.GenGet(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(5));
+    // builder.GenGet(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(2));
+    // XMM loads track SIMD pressure. Forwarding the first two pairs needs two
+    // live XMM registers. Loading slot 0 with both XOR inputs live needs three.
+    builder.GenGetSimd<16>(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(5));
+    builder.GenGetSimd<16>(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(2));
+    builder.GenGetSimd<16>(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(5));
+    builder.GenGetSimd<16>(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(2));
+    // endregion
     builder.Gen<x86_64::PxorXRegXReg, x86_64::kNoSSA>(xreg0, xreg0);
     builder.Gen<x86_64::PxorXRegXReg, x86_64::kNoSSA>(xreg1, xreg1);
-    builder.GenGet(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(0));
-    builder.GenGet(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(5));
+    // region digitalis
+    // builder.GenGet(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(0));
+    // builder.GenGet(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(5));
+    builder.GenGetSimd<16>(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(0));
+    builder.GenGetSimd<16>(machine_ir.AllocVReg(), GetThreadStateSimdRegOffset(5));
+    // endregion
     builder.Gen<x86_64::PxorXRegXReg, x86_64::kNoSSA>(xreg0, xreg1);
   }
   builder.Gen<Jump>(kNullGuestAddr);
@@ -452,7 +526,10 @@ TEST(MachineIRLocalGuestContextOptimizer, LimitRegisters) {
   x86_64::RemoveLocalGuestContextAccesses(&machine_ir,
                                           x86_64::OptimizeLocalParams{
                                               .general_reg_limit = 2,
-                                              .simd_reg_limit = 2,
+                                              // region digitalis
+                                              // .simd_reg_limit = 2,
+                                              .simd_reg_limit = 3,
+                                              // endregion
                                           });
   ASSERT_EQ(x86_64::CheckMachineIR(machine_ir), x86_64::kMachineIRCheckSuccess);
 
@@ -466,14 +543,22 @@ TEST(MachineIRLocalGuestContextOptimizer, LimitRegisters) {
 
   // Check instructions with simd regs replaced.
   if (DoesCpuStateHaveDedicatedSimdRegs()) {
-    ASSERT_EQ((*insn_it++)->opcode(), kMachineOpMovqRegMemBaseDisp);
-    ASSERT_EQ((*insn_it++)->opcode(), kMachineOpMovqRegMemBaseDisp);
+    // region digitalis
+    // ASSERT_EQ((*insn_it++)->opcode(), kMachineOpMovqRegMemBaseDisp);
+    // ASSERT_EQ((*insn_it++)->opcode(), kMachineOpMovqRegMemBaseDisp);
+    ASSERT_EQ((*insn_it++)->opcode(), kMachineOpMovdqaXRegMemBaseDisp);
+    ASSERT_EQ((*insn_it++)->opcode(), kMachineOpMovdqaXRegMemBaseDisp);
+    // endregion
     ASSERT_EQ((*insn_it++)->opcode(), kMachineOpCopy);
     ASSERT_EQ((*insn_it++)->opcode(), kMachineOpCopy);
     insn_it = std::next(insn_it, 2);
     // Should not be replaced since we would be over register limit.
-    ASSERT_EQ((*insn_it++)->opcode(), kMachineOpMovqRegMemBaseDisp);
-    ASSERT_EQ((*insn_it++)->opcode(), kMachineOpMovqRegMemBaseDisp);
+    // region digitalis
+    // ASSERT_EQ((*insn_it++)->opcode(), kMachineOpMovqRegMemBaseDisp);
+    // ASSERT_EQ((*insn_it++)->opcode(), kMachineOpMovqRegMemBaseDisp);
+    ASSERT_EQ((*insn_it++)->opcode(), kMachineOpMovdqaXRegMemBaseDisp);
+    ASSERT_EQ((*insn_it++)->opcode(), kMachineOpMovdqaXRegMemBaseDisp);
+    // endregion
 
     insn_it++;
     ASSERT_EQ((*insn_it)->opcode(), kMachineOpJump);

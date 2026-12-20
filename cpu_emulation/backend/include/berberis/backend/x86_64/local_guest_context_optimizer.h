@@ -66,6 +66,9 @@ class LocalGuestContextOptimizer {
         context_map_(
             ContextMapping{MemRegUsageMap(sizeof(CPUState), std::nullopt, machine_ir->arena()),
                            RegLifetimeCounter(machine_ir)}),
+        // region digitalis
+        active_offsets_(machine_ir->arena()),
+        // endregion
         params_(params),
         global_mappings_(machine_ir->arena()),
         offsets_used_reservation_(machine_ir->arena()) {
@@ -102,6 +105,12 @@ class LocalGuestContextOptimizer {
     // endregion
   };
 
+  // region digitalis
+  void SetMapping(size_t offset, MappedRegUsage usage);
+  template <typename Predicate>
+  void RemoveMappingsIf(Predicate should_remove);
+  // endregion
+
   bool EligibleForGlobalOpt(const MachineBasicBlockList& nonloop_nodes, MachineBasicBlock* bb);
   void InitMemRegMapFromPreds(MachineBasicBlock* bb);
   void PopulateOffsetsUsed(MachineBasicBlock* bb, ArenaVector<uint32_t>& offsets);
@@ -121,6 +130,11 @@ class LocalGuestContextOptimizer {
 
   MachineIR* machine_ir_;
   ContextMapping context_map_;
+  // region digitalis
+  // Exactly one entry for each occupied slot, even if the register is aliased.
+  // Separate from successor scratch space, which is live during UnmapOlderThan.
+  ArenaVector<uint32_t> active_offsets_;
+  // endregion
   OptimizeLocalParams params_;
   // These are the mappings available for global context optimization. They
   // map from bb.id -> [DispRegMapping]
