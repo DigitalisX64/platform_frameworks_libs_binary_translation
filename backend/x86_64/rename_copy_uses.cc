@@ -20,6 +20,113 @@
 
 namespace berberis::x86_64 {
 
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+namespace {
+
+// CBZ/CBNZ test the same value twice. Treat the two operands as one
+// logical use, and always rewrite them together.
+bool IsSelfTest(const berberis::MachineInsn* insn) {
+  return (insn->opcode() == kMachineOpTestqRegReg || insn->opcode() == kMachineOpTestlRegReg) &&
+         insn->RegAt(0) == insn->RegAt(1);
+}
+
+}  // namespace
+
+// ARM64 mixes two-address updates and SSA operations. Once LEA and VEX
+// selection have made inputs read-only, fold local full-width copies into
+// those inputs without globally renaming mutable registers.
+void ForwardSingleUseCopies(MachineIR* ir) {
+  ArenaVector<unsigned> refs(ir->NumVReg(), 0, ir->arena());
+  for (auto* bb : ir->bb_list()) {
+    for (MachineReg reg : bb->live_out()) {
+      if (reg.IsVReg()) ++refs[reg.GetVRegIndex()];
+    }
+    for (auto* insn : bb->insn_list()) {
+      for (int i = 0; i < insn->NumRegOperands(); ++i) {
+        if (i == 1 && IsSelfTest(insn)) continue;
+        MachineReg reg = insn->RegAt(i);
+        if (reg.IsVReg()) ++refs[reg.GetVRegIndex()];
+      }
+    }
+  }
+
+  for (auto* bb : ir->bb_list()) {
+    auto& insns = bb->insn_list();
+    for (auto it = insns.begin(); it != insns.end();) {
+      auto* copy = *it;
+      const bool zero_extend = copy->opcode() == kMachineOpMovlRegReg;
+      if (copy->opcode() != kMachineOpPseudoCopy && !zero_extend) {
+        ++it;
+        continue;
+      }
+      MachineReg src = copy->RegAt(1);
+      MachineReg dst = copy->RegAt(0);
+      auto* cls = copy->RegKindAt(0).RegClass();
+      if (!dst.IsVReg() || !src.IsVReg() || dst == src || refs[dst.GetVRegIndex()] != 2 ||
+          (!zero_extend && cls != &kReg64 && cls != &kXmmReg)) {
+        ++it;
+        continue;
+      }
+
+      // Look through a short run of copies, but never cross a redefinition,
+      // a different register class, an early clobber, or a block boundary.
+      auto next = it;
+      bool folded = false;
+      for (int n = 0; n < 4 && ++next != insns.end(); ++n) {
+        auto* op = *next;
+        // A GPR Copy can read a full 64-bit value even with the 32-bit
+        // register class. Its emitter uses MOVQ or coalesces the registers.
+        // A real MOVL must still clear the high half for this use.
+        if (zero_extend && op->opcode() == kMachineOpPseudoCopy && op->RegAt(1) == dst) break;
+        int input = -1;
+        bool conflict = false;
+        for (int i = 0; i < op->NumRegOperands(); ++i) {
+          auto kind = op->RegKindAt(i);
+          if (op->RegAt(i) == src && kind.IsDef()) conflict = true;
+          if (op->RegAt(i) == dst) {
+            // A 32-bit read ignores the high half of a GP copy. Even a
+            // zero-extending MOVL can go away if that is its only use.
+            // Keep the extension for 64-bit consumers, especially addresses.
+            const bool low_word =
+                (cls == &kReg64 || zero_extend) && kind.RegClass() == &kGeneralReg32;
+            const bool same_width =
+                kind.RegClass()->RegSize() == cls->RegSize() &&
+                (cls == &kReg64
+                     ? (kind.RegClass() == &kGeneralReg64 || kind.RegClass() == &kReg64)
+                     : kind.RegClass()->reg_mask == cls->reg_mask);
+            if (kind.IsUse() && !kind.IsDef() && (low_word || same_width)) {
+              input = i;
+            } else {
+              conflict = true;
+            }
+          }
+        }
+        if (conflict) break;
+        if (input >= 0) {
+          if (IsSelfTest(op)) {
+            op->SetRegAt(0, src);
+            op->SetRegAt(1, src);
+          } else {
+            op->SetRegAt(input, src);
+          }
+          folded = true;
+          break;
+        }
+        if (op->opcode() != kMachineOpPseudoCopy) break;
+      }
+      // The only reference to src removed is replaced by the new one.
+      if (folded) {
+        it = insns.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+}
+#endif
+// endregion
+
 MachineReg RenameCopyUsesMap::Get(MachineReg reg) {
   MachineReg renamed = RenameDataForReg(reg).renamed;
   if (renamed == kInvalidMachineReg) {
