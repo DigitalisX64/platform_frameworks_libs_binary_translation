@@ -131,8 +131,12 @@ void ForwardLocalSpills(MachineIR* ir) {
   }
 
   auto is_gp_copy = [](const MachineInsn* insn) {
-    return insn->opcode() == kMachineOpCopy && !insn->has_side_effects() &&
-           insn->RegKindAt(0).RegClass() == &x86_64::kGeneralReg64;
+    if (insn->opcode() != kMachineOpCopy || insn->has_side_effects()) return false;
+    // Copy::Emit uses MOVQ for GP stores, reloads and register transfers,
+    // even when the consumer only needs a word or byte (kGeneralReg32).
+    // This does not apply to real MOVL instructions or to XMM copies.
+    const auto* cls = insn->RegKindAt(0).RegClass();
+    return cls == &x86_64::kGeneralReg64 || cls == &x86_64::kGeneralReg32;
   };
   for (auto* bb : ir->bb_list()) {
     auto& insns = bb->insn_list();
@@ -141,11 +145,20 @@ void ForwardLocalSpills(MachineIR* ir) {
       if (!is_gp_copy(*store)) continue;
       MachineReg slot = (*store)->RegAt(0);
       MachineReg src = (*store)->RegAt(1);
-      if (!slot.IsSpilledReg() || !x86_64::IsGReg(src) ||
-          refs[(slot.GetSpilledRegIndex() - first) / stride] != 2) {
+      if (!slot.IsSpilledReg() || !x86_64::IsGReg(src) || src == x86_64::kMachineRegRSP) {
         continue;
       }
 
+      // Writing a value straight back to the slot it came from changes
+      // nothing, even if other blocks also use the slot.
+      if (store != insns.begin()) {
+        auto* prev = *std::prev(store);
+        if (is_gp_copy(prev) && prev->RegAt(0) == src && prev->RegAt(1) == slot) {
+          insns.erase(store);
+          continue;
+        }
+      }
+      const bool unique_pair = refs[(slot.GetSpilledRegIndex() - first) / stride] == 2;
       auto next = it;
       for (int n = 0; n < 16 && next != insns.end(); ++n, ++next) {
         auto* op = *next;
@@ -153,7 +166,13 @@ void ForwardLocalSpills(MachineIR* ir) {
             x86_64::MachineIR::IsControlTransfer(op)) {
           break;
         }
-        if (is_gp_copy(op) && op->RegAt(1) == slot && x86_64::IsGReg(op->RegAt(0))) {
+        // The first write to a private slot is dead if the next reference
+        // unconditionally overwrites the same eight bytes in this block.
+        if (is_gp_copy(op) && op->RegAt(0) == slot && x86_64::IsGReg(op->RegAt(1))) {
+          insns.erase(store);
+          break;
+        }
+        if (unique_pair && is_gp_copy(op) && op->RegAt(1) == slot && x86_64::IsGReg(op->RegAt(0))) {
           op->SetRegAt(1, src);
           insns.erase(store);
           break;
@@ -164,7 +183,8 @@ void ForwardLocalSpills(MachineIR* ir) {
         bool clobbered = false;
         for (int i = 0; i < op->NumRegOperands(); ++i) {
           MachineReg reg = op->RegAt(i);
-          if (reg == x86_64::kMachineRegRSP || (reg == src && op->RegKindAt(i).IsDef())) {
+          if (reg == slot || reg == x86_64::kMachineRegRSP ||
+              (unique_pair && reg == src && op->RegKindAt(i).IsDef())) {
             clobbered = true;
             break;
           }

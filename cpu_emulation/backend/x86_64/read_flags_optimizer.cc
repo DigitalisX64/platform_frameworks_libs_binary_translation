@@ -35,7 +35,10 @@ bool CheckRegsUnusedWithinInsnRange(MachineInsnList::iterator insn_it,
   for (; insn_it != end; ++insn_it) {
     for (auto i = 0; i < (*insn_it)->NumRegOperands(); i++) {
       if (Contains(regs, (*insn_it)->RegAt(i))) {
-        if (AsMachineInsnX86_64(*insn_it)->opcode() != kMachineOpCopy || i != 1) {
+        // region digitalis
+        // if (AsMachineInsnX86_64(*insn_it)->opcode() != kMachineOpCopy || i != 1) {
+        if ((*insn_it)->opcode() != kMachineOpCopy || i != 1) {
+        // endregion
           return false;
         }
         regs.push_back((*insn_it)->RegAt(0));
@@ -66,8 +69,12 @@ bool CheckSuccessorNode(Loop* loop, MachineBasicBlock* bb, MachineRegVector& reg
     return false;
   }
 
-  MachineEdge* postloop_edge;
-  MachineEdge* loop_edge;
+  // region digitalis
+  // MachineEdge* postloop_edge;
+  // MachineEdge* loop_edge;
+  MachineEdge* postloop_edge = nullptr;
+  MachineEdge* loop_edge = nullptr;
+  // endregion
   // Nodes have at most 2 out_edges so if this is a successor node there can be
   // at most one postloop edge.
   for (auto edge : bb->out_edges()) {
@@ -75,15 +82,23 @@ bool CheckSuccessorNode(Loop* loop, MachineBasicBlock* bb, MachineRegVector& reg
       loop_edge = edge;
     } else {
       // There should only be one exit edge.
-      CHECK_EQ(postloop_edge, nullptr);
+      // region digitalis
+      // CHECK_EQ(postloop_edge, nullptr);
+      if (postloop_edge) return false;
+      // endregion
       postloop_edge = edge;
     }
   }
   // Check if exit node.
-  if (postloop_edge == nullptr) {
+  // region digitalis
+  // if (postloop_edge == nullptr) {
+  if (!postloop_edge || !loop_edge) {
+  // endregion
     return false;
   }
-  CHECK(loop_edge);
+  // region digitalis
+  // CHECK(loop_edge);
+  // endregion
 
   // Check regs not used in node. Note this can add additional elements into regs.
   if (!CheckRegsUnusedWithinInsnRange(bb->insn_list().begin(), bb->insn_list().end(), regs)) {
@@ -216,11 +231,21 @@ void RemoveEligibleReadFlagsInLoopTree(MachineIR* machine_ir, LoopTreeNode* loop
   // TODO(b/417284998): We could skip the nodes which were already scanned in inner loops.
   for (auto* bb : *loop) {
     for (auto insn_it = bb->insn_list().begin(); insn_it != bb->insn_list().end(); insn_it++) {
-      if (AsMachineInsnX86_64(*insn_it)->opcode() == kMachineOpReadFlagsWithOverflow ||
-          AsMachineInsnX86_64(*insn_it)->opcode() == kMachineOpReadFlagsWithoutOverflow) {
+      // region digitalis
+      // if (AsMachineInsnX86_64(*insn_it)->opcode() == kMachineOpReadFlagsWithOverflow ||
+      //     AsMachineInsnX86_64(*insn_it)->opcode() == kMachineOpReadFlagsWithoutOverflow) {
+      if ((*insn_it)->opcode() == kMachineOpReadFlagsWithOverflow ||
+          (*insn_it)->opcode() == kMachineOpReadFlagsWithoutOverflow) {
+      // endregion
         auto flag_set_opt = IsEligibleReadFlag(machine_ir, loop, bb, insn_it);
         if (flag_set_opt.has_value()) {
-          RemoveReadFlags(machine_ir, ReadFlagsOptContext{bb, insn_it, flag_set_opt.value()});
+          // region digitalis
+          // RemoveReadFlags(machine_ir, ReadFlagsOptContext{bb, insn_it, flag_set_opt.value()});
+          // The setter precedes the read. Resume from the previous node:
+          // the read itself and any number of following copies can disappear.
+          auto read = insn_it--;
+          RemoveReadFlags(machine_ir, ReadFlagsOptContext{bb, read, flag_set_opt.value()});
+          // endregion
         }
       }
     }
@@ -339,8 +364,12 @@ std::optional<FlagSettingInsn> IsEligibleReadFlag(MachineIR* machine_ir,
                                                   Loop* loop,
                                                   MachineBasicBlock* bb,
                                                   MachineInsnList::iterator insn_it) {
-  CHECK(AsMachineInsnX86_64(*insn_it)->opcode() == kMachineOpReadFlagsWithOverflow ||
-        AsMachineInsnX86_64(*insn_it)->opcode() == kMachineOpReadFlagsWithoutOverflow);
+  // region digitalis
+  // CHECK(AsMachineInsnX86_64(*insn_it)->opcode() == kMachineOpReadFlagsWithOverflow ||
+  //       AsMachineInsnX86_64(*insn_it)->opcode() == kMachineOpReadFlagsWithoutOverflow);
+  CHECK((*insn_it)->opcode() == kMachineOpReadFlagsWithOverflow ||
+        (*insn_it)->opcode() == kMachineOpReadFlagsWithoutOverflow);
+  // endregion
   auto flag_register = (*insn_it)->RegAt(1);
   // We use a set here because the original register will be copy'd when
   // used as live_out. So long as these new registers adhere to the same
@@ -428,12 +457,15 @@ bool RemoveRegs(MachineRegVector& remove_from_regs, const MachineRegVector& regs
 // Removes the READFLAGS instruction, finds the instruction which generated the
 // flags, and creates copies of the registers.
 void RemoveReadFlags(MachineIR* machine_ir, ReadFlagsOptContext context) {
-  auto insn_it = context.readflags_insn;
-  auto flags_reg = (*insn_it)->RegAt(0);
-  // Delete READFLAGS instruction
-  context.bb->insn_list().erase(insn_it);
-
-  insn_it = context.flag_set_insn.insn;
+  // region digitalis
+  // auto insn_it = context.readflags_insn;
+  // auto flags_reg = (*insn_it)->RegAt(0);
+  // // Delete READFLAGS instruction
+  // context.bb->insn_list().erase(insn_it);
+  // insn_it = context.flag_set_insn.insn;
+  auto flags_reg = (*context.readflags_insn)->RegAt(0);
+  auto insn_it = context.flag_set_insn.insn;
+  // endregion
 
   berberis::MachineInsn* insn = *insn_it;
 
@@ -449,9 +481,17 @@ void RemoveReadFlags(MachineIR* machine_ir, ReadFlagsOptContext context) {
   }
 
   ArenaVector<MachineReg> reg_vec({flags_reg}, machine_ir->arena());
-  CHECK(std::next(context.flag_set_insn.insn) != context.bb->insn_list().begin());
+  // region digitalis
+  // CHECK(std::next(context.flag_set_insn.insn) != context.bb->insn_list().begin());
+  // The output is defined at the read. Its iterator must stay valid while
+  // InsertFlagGenInstructions clones that exact variant on each exit.
+  // endregion
   ReplaceFlagRegisters(
-      machine_ir, context, std::next(context.flag_set_insn.insn), reg_vec, reg_map, insn);
+  // region digitalis
+  //     machine_ir, context, std::next(context.flag_set_insn.insn), reg_vec, reg_map, insn);
+      machine_ir, context, std::next(context.readflags_insn), reg_vec, reg_map, insn);
+  context.bb->insn_list().erase(context.readflags_insn);
+  // endregion
 }
 
 // Propagates the copied input registers, and regenerates the EFLAGs register if
@@ -491,8 +531,11 @@ void ReplaceFlagRegisters(MachineIR* machine_ir,
   }
 
   while (insn_it != context.bb->insn_list().end()) {
-    if (AsMachineInsnX86_64(*insn_it)->opcode() == kMachineOpCopy &&
-        Contains(flags_regs, (*insn_it)->RegAt(1))) {
+    // region digitalis
+    // if (AsMachineInsnX86_64(*insn_it)->opcode() == kMachineOpCopy &&
+    //     Contains(flags_regs, (*insn_it)->RegAt(1))) {
+    if ((*insn_it)->opcode() == kMachineOpCopy && Contains(flags_regs, (*insn_it)->RegAt(1))) {
+    // endregion
       // If flags register was copied we add the copy to flags_regs and delete instruction.
       flags_regs.push_back((*insn_it)->RegAt(0));
       insn_it = context.bb->insn_list().erase(insn_it);

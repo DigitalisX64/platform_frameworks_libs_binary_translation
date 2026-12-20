@@ -1075,6 +1075,7 @@ class HeavyOptimizerFrontend {
     MachineBasicBlock* else_bb;
   };
   void AddFusedCondBranchEntries();
+  void FoldUnsignedCompareNZCV();
 
   // Preserve the original predicate until ResolveJumps has separated any
   // direct entries to the select from the preceding flag setter.

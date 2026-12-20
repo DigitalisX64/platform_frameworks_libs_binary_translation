@@ -546,7 +546,8 @@ void RecoverySplitGetForwarder::InvalidateReg(MachineReg reg) {
 
 void RecoverySplitGetForwarder::ForwardInsn(const MachineBasicBlock* bb,
                                             MachineInsnList::iterator insn_it) {
-  auto* insn = AsMachineInsnX86_64(*insn_it);
+  // Common instructions such as Copy and Branch have no x86 operand data.
+  auto* insn = *insn_it;
   // No guest-context pass models a call as reading or writing guest state;
   // forget everything rather than carry a value across one.
   if (insn->opcode() == kMachineOpCallImm) {
@@ -564,7 +565,7 @@ void RecoverySplitGetForwarder::ForwardInsn(const MachineBasicBlock* bb,
   }
 
   if (machine_ir_->IsCPUStateGet(insn)) {
-    size_t disp = insn->disp();
+    size_t disp = AsMachineInsnX86_64(insn)->disp();
     auto access = GetContextAccess(insn);
     if (!optimized_offsets_[disp] || access.size == 2) {
       return;
@@ -621,7 +622,7 @@ void RecoverySplitGetForwarder::ForwardInsn(const MachineBasicBlock* bb,
   }
 
   if (machine_ir_->IsCPUStatePut(insn)) {
-    size_t disp = insn->disp();
+    size_t disp = AsMachineInsnX86_64(insn)->disp();
     auto access = GetContextAccess(insn);
     InvalidateOverlapping(disp, disp + access.size);
     if (optimized_offsets_[disp] && access.size != 2 &&
@@ -635,13 +636,21 @@ void RecoverySplitGetForwarder::ForwardInsn(const MachineBasicBlock* bb,
   // form the map does not model: forget every slot it could touch.
   for (int i = 0; i < insn->NumRegOperands(); i++) {
     if (insn->RegAt(i) == kCPUStatePointer) {
-      constexpr int64_t kMaxAccessSize = 32;
-      int64_t disp = static_cast<int32_t>(insn->disp());
-      InvalidateOverlapping(disp, disp + kMaxAccessSize);
-      int64_t disp2 = static_cast<int32_t>(insn->disp2());
-      if (disp2 != 0) {
-        InvalidateOverlapping(disp2, disp2 + kMaxAccessSize);
+      // Only [base + disp] has a known range. Unused displacement fields
+      // are uninitialized, and an index can alias any tracked slot.
+      auto [base, index] = OpcodeHasMemoryBaseIndex(insn->opcode(), 0);
+      bool simple = base && !index;
+      for (size_t operand = 1; operand < 3; ++operand) {
+        auto [extra_base, extra_index] = OpcodeHasMemoryBaseIndex(insn->opcode(), operand);
+        simple = simple && !extra_base && !extra_index;
       }
+      if (!simple) {
+        InvalidateOverlapping(0, sizeof(CPUState));
+        return;
+      }
+      constexpr int64_t kMaxAccessSize = 32;
+      int64_t disp = static_cast<int32_t>(AsMachineInsnX86_64(insn)->disp());
+      InvalidateOverlapping(disp, disp + kMaxAccessSize);
       break;
     }
   }
