@@ -442,6 +442,99 @@ class Arm64LiteTranslateRegionTest : public ::testing::Test {
   ThreadState state_{};
 };
 
+TEST_F(Arm64LiteTranslateRegionTest, IndirectExitPreservesTargetAndFpStatus) {
+  constexpr uint32_t kRet = 0xd65f03c0, kBrX17 = 0xd61f0220, kBlrX30 = 0xd63f03c0;
+  static uint32_t stop;
+  const GuestAddr target = ToGuestAddr(&stop) | 0xab00'0000'0000'0000ULL;
+  for (auto branch : {kRet, kBrX17, kBlrX30}) {
+    for (bool fp : {false, true}) {
+      // Map the branch input second (RCX) and a modified guest register
+      // third (RSI). Without mapping the branch input is a temporary (RDX).
+      const uint8_t rn = branch == kBrX17 ? 17 : 30;
+      const uint32_t code[] = {MovzX(5, 11),
+                               AddImmX(rn, rn, 0),
+                               MovzX(6, 13),
+                               fp ? 0x1e211800u : 0xd503201fu,  // fdiv s0, s0, s1 or nop
+                               branch};
+      const GuestAddr start = ToGuestAddr(code);
+      for (bool mapping : {false, true}) {
+        for (bool dispatch : {false, true}) {
+          SCOPED_TRACE(::testing::Message() << branch << " fp=" << fp << " mapping=" << mapping
+                                            << " dispatch=" << dispatch);
+          MachineCode mc;
+          auto [success, end] = TryLiteTranslateRegion(start,
+                                                       &mc,
+                                                       {.end_pc = start + sizeof(code),
+                                                        .allow_dispatch = dispatch,
+                                                        .enable_reg_mapping = mapping});
+          ASSERT_TRUE(success);
+          ASSERT_EQ(end, start + sizeof(code));
+          auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
+          state_.cpu.insn_addr = start;
+          state_.cpu.x[5] = state_.cpu.x[6] = 0;
+          const GuestAddr plain = ToGuestAddr(&stop);
+          state_.cpu.x[30] = rn == 30 ? target : plain;
+          state_.cpu.x[17] = rn == 17 ? target : plain;
+          state_.cpu.v[0] = 0x3f800000u;  // 1.0f / 0.0f raises DZC.
+          state_.cpu.v[1] = 0;
+          state_.cpu.emulated_fpsr = 1;  // Preserve a sticky IOC.
+          const auto mxcsr = _mm_getcsr();
+          _mm_setcsr(0x1f80);
+          TestingRunGeneratedCode(&state_, host, plain);
+          _mm_setcsr(mxcsr);
+          EXPECT_EQ(state_.cpu.insn_addr, target);
+          EXPECT_EQ(state_.cpu.x[30], branch == kBlrX30 ? end : (rn == 30 ? target : plain));
+          EXPECT_EQ(state_.cpu.x[17], rn == 17 ? target : plain);
+          EXPECT_EQ(state_.cpu.x[5], 11u);
+          EXPECT_EQ(state_.cpu.x[6], 13u);
+          EXPECT_EQ(state_.cpu.emulated_fpsr, fp ? 3u : 1u);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, IndirectDispatchChecksSignalsAndReloadsSlot) {
+  static const uint32_t caller[] = {0xd61f0220};  // br x17
+  static uint32_t callee[1];
+  const GuestAddr start = ToGuestAddr(caller);
+  const GuestAddr target = ToGuestAddr(callee);
+  MachineCode mc;
+  auto [success, end] = TryLiteTranslateRegion(start, &mc, {.end_pc = start + sizeof(caller)});
+  ASSERT_TRUE(success);
+  ASSERT_EQ(end, start + sizeof(caller));
+  auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
+  auto* cache = TranslationCache::GetInstance();
+  for (uint16_t value : {17, 42}) {
+    callee[0] = MovzX(0, value);
+    MachineCode body;
+    auto [ok, next] = TryLiteTranslateRegion(
+        target, &body, {.end_pc = target + sizeof(callee), .allow_dispatch = false});
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(next, target + sizeof(callee));
+    auto* entry = cache->AddAndLockForTranslation(target, 0);
+    ASSERT_NE(entry, nullptr);
+    cache->SetTranslatedAndUnlock(target,
+                                  entry,
+                                  sizeof(callee),
+                                  GuestCodeEntry::Kind::kLiteTranslated,
+                                  {GetDefaultCodePoolInstance()->Add(&body), body.install_size()});
+    state_.cpu.x[0] = 0;
+    state_.cpu.x[17] = target;
+    state_.cpu.insn_addr = start;
+    state_.pending_signals_status.store(kPendingSignalsPresent);
+    berberis_RunGeneratedCode(&state_, host);
+    EXPECT_EQ(state_.cpu.insn_addr, target);
+    EXPECT_EQ(state_.cpu.x[0], 0u);
+    state_.cpu.insn_addr = start;
+    state_.pending_signals_status.store(kPendingSignalsEnabled);
+    berberis_RunGeneratedCode(&state_, host);
+    EXPECT_EQ(state_.cpu.insn_addr, next);
+    EXPECT_EQ(state_.cpu.x[0], value);
+    cache->InvalidateGuestRange(target, next);
+  }
+}
+
 // Interpreter-vs-EXPECTED for the NEON structured load/store family (LD1-4 /
 // ST1-4, multi-register interleaved and single-lane + replicate). Skia's glyph
 // blitter and pixel-format conversion lean heavily on these to de/interleave
@@ -6826,6 +6919,84 @@ constexpr uint32_t StpXPostIndex(uint8_t rt1, uint8_t rt2, uint8_t rn, int8_t im
   return 0xA8800000 | (imm << 15) | (rt2 << 10) | (rn << 5) | rt1;
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, VariableShiftPreservesMappedCountAndData) {
+  // Map X0 and X1 first. RCX is the second permanent GPR. Exercise it as
+  // the count, the value, an unrelated live register and both operands.
+  static const uint32_t code[] = {
+      LsrvX(4, 0, 1),
+      LslvX(5, 1, 2),
+      AsrvX(6, 0, 2),
+      RorvX(7, 1, 1),
+      LsrvX(8, 0, 3) & 0x7fff'ffffu,  // W shift with count 0 mod 32.
+      LslvX(9, 1, 1) & 0x7fff'ffffu,
+      RorvX(1, 1, 2),  // Overwrite RCX only after consuming the original value.
+  };
+  for (bool mapping : {false, true}) {
+    MachineCode mc;
+    const GuestAddr start = ToGuestAddr(code);
+    auto [success, end] =
+        TryLiteTranslateRegion(start,
+                               &mc,
+                               LiteTranslateParams{.end_pc = start + sizeof(code),
+                                                   .allow_dispatch = false,
+                                                   .enable_reg_mapping = mapping});
+    ASSERT_TRUE(success);
+    ASSERT_EQ(end, start + sizeof(code));
+    auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
+    state_.cpu.insn_addr = start;
+    state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+    state_.cpu.x[0] = 0x8000'0000'ffff'1234ULL;
+    state_.cpu.x[1] = 65;
+    state_.cpu.x[2] = 4;
+    state_.cpu.x[3] = 32;
+    TestingRunGeneratedCode(&state_, host, end);
+    EXPECT_EQ(state_.cpu.x[0], 0x8000'0000'ffff'1234ULL);
+    EXPECT_EQ(state_.cpu.x[1], 0x1000'0000'0000'0004ULL);
+    EXPECT_EQ(state_.cpu.x[2], 4u);
+    EXPECT_EQ(state_.cpu.x[4], 0x4000'0000'7fff'891aULL);
+    EXPECT_EQ(state_.cpu.x[5], 1040u);
+    EXPECT_EQ(state_.cpu.x[6], 0xf800'0000'0fff'f123ULL);
+    EXPECT_EQ(state_.cpu.x[7], 0x8000'0000'0000'0020ULL);
+    EXPECT_EQ(state_.cpu.x[8], 0xffff'1234u);
+    EXPECT_EQ(state_.cpu.x[9], 130u);
+    EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, TaggedPairBaseAlsoStoredAndOverwritten) {
+  alignas(16) uint64_t buf[4] = {};
+  const uint64_t base = ToGuestAddr(&buf[2]) | 0xab00'0000'0000'0000ULL;
+  state_.cpu.x[0] = base;
+  state_.cpu.x[1] = 0x1122'3344'5566'7788ULL;
+  static const uint32_t code[] = {
+      StpXSigned(1, 0, 0, -2),  // stp x1, x0, [x0, #-16]
+      LdpX(0, 1, 0, -2),        // ldp x0, x1, [x0, #-16]
+  };
+  ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  EXPECT_EQ(buf[0], 0x1122'3344'5566'7788ULL);
+  EXPECT_EQ(buf[1], base);
+  EXPECT_EQ(state_.cpu.x[0], buf[0]);
+  EXPECT_EQ(state_.cpu.x[1], base);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, TaggedPairWritebackPreservesTag) {
+  alignas(16) uint64_t buf[4] = {};
+  const uint64_t base = ToGuestAddr(&buf[2]) | 0xcd00'0000'0000'0000ULL;
+  state_.cpu.x[5] = base;
+  state_.cpu.x[3] = 123;
+  state_.cpu.x[4] = 456;
+  static const uint32_t code[] = {
+      StpXPreIndex(3, 4, 5, -2),  // stp x3, x4, [x5, #-16]!
+      LdpXPostIndex(6, 7, 5, 3),  // ldp x6, x7, [x5], #24
+  };
+  ASSERT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
+  EXPECT_EQ(buf[0], 123u);
+  EXPECT_EQ(buf[1], 456u);
+  EXPECT_EQ(state_.cpu.x[6], 123u);
+  EXPECT_EQ(state_.cpu.x[7], 456u);
+  EXPECT_EQ(state_.cpu.x[5], base + 8);
+}
+
 // LDP X3, X4, [X5, #0x10]!  (pre-index)
 // Verifies (a) the load reads from base+offset, not base, and (b) the base
 // register is updated to base+offset.  An earlier decoder revision mis-routed
@@ -6908,8 +7079,8 @@ TEST_F(Arm64LiteTranslateRegionTest, StpPostIndexUpdatesBase) {
 
 // Function prologue/epilogue pair ops at a SATURATED permanent-mapping pool.
 // A 14-app prebuilt-APK LITE_FAIL sweep showed 94% of all lite-translation
-// failures were SP-based STP/LDP: a pair op with an SP base needs 6 GP temps
-// (base + address + a TBI mask and a data/result temp per element), and the
+// failures were SP-based STP/LDP: a pair op with an SP base needed 6 GP temps
+// (now 5 with a shared TBI mask), and the
 // old adaptive temp reservation left only 4 at the pressure wall, so every
 // callee-save prologue/epilogue reached under pressure failed the region and
 // forced a clamp-and-retranslate split.  With the fixed temp reserve

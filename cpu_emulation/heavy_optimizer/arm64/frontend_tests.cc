@@ -4022,7 +4022,6 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, LdrswLiteralSignExtends) {
 // Inspect the memory operands before the backend's dead-code pass. Even when
 // the address calculation is shared, the two fault PCs must remain distinct.
 TEST_F(Arm64HeavyOptimizerFrontendTest, ReuseMaskedBaseOnlyOnDominatedAccesses) {
-  if (!host_platform::kHasBMI2) GTEST_SKIP();
   auto check = [](std::initializer_list<uint32_t> code, bool share, bool pair = false) {
     Arena arena;
     x86_64::MachineIR ir(&arena);
@@ -4049,7 +4048,11 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ReuseMaskedBaseOnlyOnDominatedAccesses) 
         const auto* exit = recovery->insn_list().back();
         ASSERT_EQ(exit->opcode(), kMachineOpJump);
         pcs[count] = static_cast<const Jump*>(exit)->target();
-        bases[count++] = insn->RegAt(insn->opcode() == kMachineOpMovqMemBaseDispReg ? 0 : 1);
+        const auto opcode = insn->opcode();
+        const bool store = opcode == kMachineOpMovqMemBaseDispReg ||
+                           opcode == kMachineOpMovwMemBaseDispReg ||
+                           opcode == kMachineOpMovbMemBaseDispReg;
+        bases[count++] = insn->RegAt(store ? 0 : 1);
       }
     }
     ASSERT_EQ(count, 2u);
@@ -4064,6 +4067,9 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ReuseMaskedBaseOnlyOnDominatedAccesses) 
   constexpr uint32_t store = StrXuoff(2, 1, 0);
   check({save, load, store}, true);
   check({LdrXuoff(3, 1, 1), store}, true);
+  check({LdrhWuoff(3, 1, 1), StrbWuoff(2, 1, 0)}, true);
+  check({LdrbWuoff(3, 1, 0), StrhWuoff(2, 1, 1)}, true);
+  check({LdrbWuoff(1, 1, 0), StrhWuoff(2, 1, 1)}, false);
   check({LdpX(1, 2, 1, 1)}, true, true);
   check({StpX(1, 2, 1, 0)}, true, true);
   check({save & 0x7fffffffu, load, store}, false);  // MOV W1, W0

@@ -264,29 +264,18 @@ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
 
 void LiteTranslator::ExitRegionIndirect(Register target) {
   StoreMappedRegs();
-  // skip the mirror-spill scaffolding entirely when no
-  // FP/SIMD work happened in this region (see EmitMxcsrToFpsrMirror comment).
-  if (!fp_dirty_) {
-    // Move target to rax directly; no spill needed.
-    if (target != as_.rax) {
-      as_.Movq(as_.rax, target);
-    }
-  } else {
-    // Spill target across the mirror because EmitMxcsrToFpsrMirror clobbers
-    // rax/rcx/rdx, and target may live in rcx or rdx (both in the allocator
-    // pool). Allocate an extra 16-byte slot below rsp: lower 4 bytes for the
-    // mirror's stmxcsr scratch (referenced via [rsp+0]), upper 8 bytes for
-    // the spilled target. Restore rax with target's value, then restore rsp.
-    as_.Subq(as_.rsp, int32_t{16});
-    as_.Movq({.base = as_.rsp, .disp = 8}, target);
-    EmitMxcsrToFpsrMirror();
-    as_.Movq(as_.rax, {.base = as_.rsp, .disp = 8});
-    as_.Addq(as_.rsp, int32_t{16});
+  // Only the branch target is live after writeback. Keep it in a register
+  // across the mirror, which uses RAX, RCX, RDX and the existing [rsp] slot.
+  if (fp_dirty_ && (target == as_.rax || target == as_.rcx || target == as_.rdx)) {
+    as_.Movq(as_.rsi, target);
+    target = as_.rsi;
   }
+  EmitMxcsrToFpsrMirror();
+  // Dispatch copies the guest PC to RAX and can reuse target for the lookup.
   if (params_.allow_dispatch) {
-    EmitIndirectDispatch(&as_, as_.rax);
+    EmitIndirectDispatch(&as_, target);
   } else {
-    EmitExitGeneratedCode(&as_, as_.rax);
+    EmitExitGeneratedCode(&as_, target);
   }
 }
 
