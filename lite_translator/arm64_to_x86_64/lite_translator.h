@@ -531,10 +531,7 @@ class LiteTranslator {
   }
 
   // Zero the upper 64 bits (Q=0 / D-register semantics).
-  void MaskLow64(SimdRegister xmm) {
-    as_.Pslldq(xmm, int8_t{8});
-    as_.Psrldq(xmm, int8_t{8});
-  }
+  void MaskLow64(SimdRegister xmm) { as_.Movq(xmm, xmm); }
 
   // Shared RDX/RCX spill scaffolding for UDIV/SDIV. Both hand-place the
   // dividend in RDX:RAX and must preserve RDX — and RCX when the guest divisor

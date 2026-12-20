@@ -7340,6 +7340,12 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
           break;
       }
     } else {
+      if (!args.q) {
+        // The upper two lanes are inactive. Replicate the low pair before
+        // arithmetic so a signaling NaN or 0/0 there cannot affect FPSR.
+        builder_.Gen<x86_64::MovlhpsXRegXReg>(xn.machine_reg(), xn.machine_reg());
+        builder_.Gen<x86_64::MovlhpsXRegXReg>(xm.machine_reg(), xm.machine_reg());
+      }
       switch (args.opcode) {
         case Decoder::AdvSimdThreeSameOpcode::kFaddV:
           builder_.Gen<x86_64::AddpsXRegXReg>(xn.machine_reg(), xm.machine_reg());

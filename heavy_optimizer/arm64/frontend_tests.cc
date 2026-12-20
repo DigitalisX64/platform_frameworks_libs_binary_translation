@@ -7791,6 +7791,24 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FmulVec4S) {
 }
 
 // FDIV v0.2d, v1.2d, v2.2d (U=1, FP64): per-lane double divide.
+TEST_F(Arm64HeavyOptimizerFrontendTest, InactiveFpLanesKeepFpsr) {
+  static const uint32_t code[] = {FdivVec(/*dbl=*/false, /*q=*/false, 0, 1, 2)};
+  SetV128(&state_, 1, 0x3f8000003f800000ULL, 0x7f80000100000000ULL);
+  SetV128(&state_, 2, 0x3f8000003f800000ULL, 0u);
+  const GuestAddr end = ToGuestAddr(code) + sizeof(code);
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(0x1f80);
+  bool ok = false;
+  const auto pc = RunRegion(&state_, code, end, &ok);
+  const auto invalid = _mm_getcsr() & 1;
+  _mm_setcsr(saved);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(pc, end);
+  EXPECT_EQ(VLo64(&state_, 0), 0x3f8000003f800000ULL);
+  EXPECT_EQ(VUpperHi64(&state_, 0), 0u);
+  EXPECT_EQ(invalid, 0u);
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FdivVec2D) {
   static const uint32_t code[] = {FdivVec(/*dbl=*/true, /*q=*/true, 0, 1, 2)};
   // v1 = 6.0, -8.0 ; v2 = 2.0, 4.0.

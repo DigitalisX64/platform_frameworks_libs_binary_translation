@@ -13309,6 +13309,23 @@ TEST_F(Arm64LiteTranslateRegionTest, FmulVec2D) {
   EXPECT_DOUBLE_EQ(r[1], -16.0);
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, InactiveFpLanesKeepFpsr) {
+  for (uint32_t op : {FdivVec4S(0, 1, 2) & ~(1u << 30), FaddVec2S(0, 1, 2)}) {
+    const uint32_t code[] = {op};
+    const bool divide = op != FaddVec2S(0, 1, 2);
+    const __uint128_t upper = divide ? 0u : 0x7f800001u;
+    state_.cpu.v[1] = state_.cpu.v[2] = (upper << 64) | 0x3f8000003f800000ULL;
+    state_.cpu.emulated_fpsr = 1u << 27;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(0x1f80);
+    const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(state_.cpu.v[0], divide ? 0x3f8000003f800000ULL : 0x4000000040000000ULL);
+    EXPECT_EQ(state_.cpu.emulated_fpsr, 1u << 27);
+  }
+}
+
 TEST_F(Arm64LiteTranslateRegionTest, FdivVec4S) {
   StoreVec4S(state_.cpu, 1, 8.0f,  -10.0f, 1.0f,  256.0f);
   StoreVec4S(state_.cpu, 2, 2.0f,    4.0f, 8.0f,   16.0f);
