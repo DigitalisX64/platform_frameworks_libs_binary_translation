@@ -110,6 +110,49 @@ class Arm64LiteLoopTest : public ::testing::Test {
   struct sigaction old_sa_ = {};
 };
 
+TEST_F(Arm64LiteLoopTest, UnconditionalBranchNeedsOnlyOneExit) {
+  // Both paths write X1 and exit to PC+4 after the second instruction.
+  // The explicit branch must not also emit a second, unreachable exit.
+  static const uint32_t plain[] = {kAddX1X1Imm1, 0xd503201f};   // nop
+  static const uint32_t branch[] = {kAddX1X1Imm1, 0x14000001};  // b .+4
+  MachineCode fallthrough;
+  MachineCode direct;
+  TranslateInto(plain, &fallthrough, false);
+  TranslateInto(branch, &direct, false);
+  EXPECT_EQ(direct.install_size(), fallthrough.install_size());
+  RunOnce(AsHostCode(GetDefaultCodePoolInstance()->Add(&direct)),
+          ToGuestAddr(branch) + sizeof(branch));
+  EXPECT_EQ(state_.cpu.x[1], 1u);
+}
+
+TEST_F(Arm64LiteLoopTest, ConditionalRegionEndsKeepBothExits) {
+  // Each branch targets the preceding ADD and ends decoding. The untaken
+  // path still needs a writeback and an exit at the sequential PC.
+  for (uint32_t branch : {0x54ffffe0u, 0xb4ffffe0u, 0x3607ffe0u}) {  // b.eq, cbz x0, tbz x0,#0
+    SCOPED_TRACE(branch);
+    const uint32_t code[] = {kAddX1X1Imm1, branch};
+    auto host = Translate(code, /*allow_loops=*/false);
+    for (bool taken : {false, true}) {
+      state_.cpu.flags = taken ? static_cast<uint16_t>(CPUState::kFlagZero) : 0;
+      state_.cpu.x[0] = taken ? 0 : 1;
+      state_.cpu.x[1] = 41;
+      RunOnce(host, ToGuestAddr(code) + (taken ? 0 : sizeof(code)));
+      EXPECT_EQ(state_.cpu.x[1], 42u);
+    }
+  }
+}
+
+TEST_F(Arm64LiteLoopTest, ReturnKeepsEarlierFaultExit) {
+  static const uint32_t code[] = {kAddX1X1Imm1, kLdrX2X0, 0xd65f03c0};  // ret
+  auto host = Translate(code, /*allow_loops=*/false);
+  state_.cpu.x[0] = kFaultingAddr;
+  state_.cpu.x[1] = 41;
+  state_.cpu.x[30] = ToGuestAddr(code) + sizeof(code);
+  RunOnce(host, ToGuestAddr(&code[1]));
+  EXPECT_NE(g_recovery_rip, 0u);
+  EXPECT_EQ(state_.cpu.x[1], 42u);
+}
+
 TEST_F(Arm64LiteLoopTest, CountedLoopRunsInRegion) {
   static const uint32_t code[] = {kAddX1X1X2, kSubsX0X0Imm1, kBack2Cond};
   HostCode host_code = Translate(code);

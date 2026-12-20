@@ -106,9 +106,9 @@ class Allocator {
   // register pressure makes guest-register accesses spill through ThreadState
   // memory (see GetReg/SetReg) instead of failing the region.
   //
-  // Sized by the worst-case temp appetite of the hottest instruction class:
-  // an SP-based LDP/STP needs exactly 6 GP temps (base + address + a TBI mask
-  // and a data/result temp per element). Measured on a 14-app prebuilt sweep,
+  // Originally sized for an SP-based LDP/STP with separate TBI masks.
+  // Sharing the mask leaves one of the six GP temps free (base + address +
+  // untagged address + two data/result temps). In a 14-app prebuilt sweep,
   // 94% of all lite-translation failures were STP/LDP starving for temps at
   // the pressure wall; with the reserve they always fit. An instruction
   // needing MORE than the reserve still fails cleanly under pressure and
