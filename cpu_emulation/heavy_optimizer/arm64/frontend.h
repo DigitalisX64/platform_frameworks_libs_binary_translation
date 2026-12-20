@@ -109,7 +109,8 @@ class HeavyOptimizerFrontend {
         flag_register_(machine_ir->AllocVReg()),
         is_uncond_branch_(false),
         branch_targets_(machine_ir->arena()),
-        fused_cond_branches_(machine_ir->arena()) {
+        fused_cond_branches_(machine_ir->arena()),
+        cond_selects_(machine_ir->arena()) {
     StartRegion();
   }
 
@@ -194,6 +195,42 @@ class HeavyOptimizerFrontend {
   //
 
   Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit, Register src, uint32_t imm);
+
+  // CMP and TST discard the arithmetic result. Keep both operands read-only
+  // and materialize the same NZCV as SUBS and ANDS respectively.
+  void CompareImm(bool wide, Register src, uint32_t imm) {
+    if (!success()) return;
+    auto value = static_cast<int32_t>(imm);
+    Register flags = wide ? std::get<0>(Gen<x86_64::CmpqRegImm>(src, value))
+                          : std::get<0>(Gen<x86_64::CmplRegImm>(src, value));
+    EmitMaterializeNZCV(flags, /*is_sub=*/true);
+  }
+
+  void CompareReg(bool wide, Register lhs, Register rhs) {
+    if (!success()) return;
+    Register flags = wide ? std::get<0>(Gen<x86_64::CmpqRegReg>(lhs, rhs))
+                          : std::get<0>(Gen<x86_64::CmplRegReg>(lhs, rhs));
+    EmitMaterializeNZCV(flags, /*is_sub=*/true);
+  }
+
+  void TestBits(bool wide, Register src, uint64_t bits) {
+    if (!success()) return;
+    Register mask = GetImm(bits);
+    Register flags = wide ? std::get<0>(Gen<x86_64::TestqRegReg>(src, mask))
+                          : std::get<0>(Gen<x86_64::TestlRegReg>(src, mask));
+    EmitMaterializeNZCV(flags, /*is_sub=*/false);
+  }
+
+  // Match the Lite translator's MOV hook. An X write can reuse the input;
+  // a W write must also clear its upper half.
+  void MoveRegister(uint8_t dst, uint8_t src, bool is_64bit) {
+    if (!success()) return;
+    Register value = src == 31 ? GetImm(0) : GetReg(src);
+    if (!is_64bit && src != 31) {
+      value = std::get<0>(Gen<x86_64::MovlRegReg>(value));
+    }
+    SetReg(dst, value);
+  }
 
   Register AddSubImmTags(bool is_sub, Register src, uint8_t uimm6, uint8_t uimm4);
 
@@ -342,13 +379,8 @@ class HeavyOptimizerFrontend {
   // CSEL/CSINC/CSINV/CSNEG Rd, Rn, Rm, cond:
   //   Rd = cond ? Rn : transform(Rm)
   // where transform is identity (CSEL), +1 (CSINC), ~ (CSINV), or - (CSNEG).
-  // Mirrors lite_translator.h::ConditionalSelect: materialize the false case
-  // (transform(Rm)) into a result register, then conditionally overwrite it with
-  // Rn when the condition holds. Structured with then/merge basic blocks (the
-  // overwrite happens in then_bb, both paths fall into merge_bb) like BranchCond,
-  // since the heavy IR has no condition-immediate CMOV adapter. AL/NV always
-  // select Rn. 32-bit forms zero-extend. Defined in the .cc (needs basic-block
-  // manipulation). Returns the result register.
+  // CMOV overwrites the transformed Rm with Rn when the condition holds.
+  // AL/NV always select Rn. 32-bit forms zero-extend after the selection.
   Register ConditionalSelect(Decoder::ConditionalSelectOpcode opcode,
                              bool is_64bit,
                              Register src1,
@@ -1021,6 +1053,11 @@ class HeavyOptimizerFrontend {
   };
   // At most this many machine instructions between the store and the B.cond.
   static constexpr size_t kMaxNZCVGapInsns = 256;
+  // On success, move it from the NZCV store back to the matching ReadFlags.
+  [[nodiscard]] static std::optional<NZCVStoreTail> MatchNZCVStoreTail(
+      Decoder::Condition cond,
+      MachineInsnList::iterator begin,
+      MachineInsnList::iterator& it);
   [[nodiscard]] std::optional<NZCVStoreTail> TakeNZCVStoreTail(Decoder::Condition cond);
   [[nodiscard]] static bool IsNZCVStore(const MachineInsn* insn);
   [[nodiscard]] static bool IsNZCVGapInsn(const MachineInsn* insn);
@@ -1038,6 +1075,16 @@ class HeavyOptimizerFrontend {
     MachineBasicBlock* else_bb;
   };
   void AddFusedCondBranchEntries();
+
+  // Preserve the original predicate until ResolveJumps has separated any
+  // direct entries to the select from the preceding flag setter.
+  struct CondSelect {
+    GuestAddr addr;
+    Decoder::Condition cond;
+    MachineInsnList::iterator predicate;
+    MachineInsnList::iterator cmov;
+  };
+  void FuseCondSelects();
 
   // Map the x86 EFLAGS a preceding UCOMIS{S,D} left in `flags_vreg` to ARM64 FP
   // NZCV and store the packed word into ThreadState.cpu.flags. Bit-exact with
@@ -1110,6 +1157,7 @@ class HeavyOptimizerFrontend {
   ArenaMap<GuestAddr, MachineInsnPosition> branch_targets_;
   // Every B.cond of the region that BranchCond fused with its setter.
   ArenaVector<FusedCondBranch> fused_cond_branches_;
+  ArenaVector<CondSelect> cond_selects_;
 
   template <typename... T>
   static constexpr void UNUSED_ARGS(const T&...) {}

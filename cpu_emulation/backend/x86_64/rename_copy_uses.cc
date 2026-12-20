@@ -46,7 +46,8 @@ void ForwardSingleUseCopies(MachineIR* ir) {
     auto& insns = bb->insn_list();
     for (auto it = insns.begin(); it != insns.end();) {
       auto* copy = *it;
-      if (copy->opcode() != kMachineOpCopy) {
+      const bool zero_extend = copy->opcode() == kMachineOpMovlRegReg;
+      if (copy->opcode() != kMachineOpCopy && !zero_extend) {
         ++it;
         continue;
       }
@@ -54,7 +55,7 @@ void ForwardSingleUseCopies(MachineIR* ir) {
       MachineReg dst = copy->RegAt(0);
       auto* cls = copy->RegKindAt(0).RegClass();
       if (!dst.IsVReg() || !src.IsVReg() || dst == src || refs[dst.GetVRegIndex()] != 2 ||
-          (cls != &kGeneralReg64 && cls != &kXmmReg)) {
+          (!zero_extend && cls != &kGeneralReg64 && cls != &kXmmReg)) {
         ++it;
         continue;
       }
@@ -65,16 +66,24 @@ void ForwardSingleUseCopies(MachineIR* ir) {
       bool folded = false;
       for (int n = 0; n < 4 && ++next != insns.end(); ++n) {
         auto* op = *next;
+        // A GPR Copy can read a full 64-bit value even with the 32-bit
+        // register class. Its emitter uses MOVQ or coalesces the registers.
+        // A real MOVL must still clear the high half for this use.
+        if (zero_extend && op->opcode() == kMachineOpCopy && op->RegAt(1) == dst) break;
         int input = -1;
         bool conflict = false;
         for (int i = 0; i < op->NumRegOperands(); ++i) {
           auto kind = op->RegKindAt(i);
           if (op->RegAt(i) == src && kind.IsDef()) conflict = true;
           if (op->RegAt(i) == dst) {
-            // VecReg128 and XmmReg have separate descriptors for the same
-            // physical registers. Check both the allowed set and the width.
-            if (kind.IsInput() && !kind.IsDef() && kind.RegClass()->HasSameRegs(cls) &&
-                kind.RegClass()->RegSize() == cls->RegSize()) {
+            // A 32-bit read ignores the high half of a GP copy. Even a
+            // zero-extending MOVL can go away if that is its only use.
+            // Keep the extension for 64-bit consumers, especially addresses.
+            const bool low_word =
+                (cls == &kGeneralReg64 || zero_extend) && kind.RegClass() == &kGeneralReg32;
+            const bool same_width =
+                kind.RegClass()->RegSize() == cls->RegSize() && kind.RegClass()->HasSameRegs(cls);
+            if (kind.IsInput() && !kind.IsDef() && (low_word || same_width)) {
               input = i;
             } else {
               conflict = true;
