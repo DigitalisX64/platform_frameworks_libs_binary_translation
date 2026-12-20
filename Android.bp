@@ -429,6 +429,7 @@ cc_test_host {
             ],
             whole_static_libs: [
                 "libberberis_tests_main",
+                "libberberis_backend_arm64_to_x86_64_unit_tests",
                 "libberberis_heavy_optimizer_arm64_unit_tests",
                 "libberberis_lite_translator_arm64_to_x86_64",
                 "libberberis_lite_translator_arm64_to_x86_64_unit_tests",
