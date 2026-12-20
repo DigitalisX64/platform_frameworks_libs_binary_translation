@@ -1459,8 +1459,7 @@
           SimdRegister xn = AllocTempSimdReg();
           SimdRegister xm = AllocTempSimdReg();
           if (!success()) { return; }
-          LoadVReg(xn, args.rn);
-          LoadVReg(xm, args.rm);
+          LoadFpBinary(xn, xm, args.rn, args.rm, 16);
           if (is_double) {
             switch (args.opcode) {
               case Decoder::AdvSimdThreeSameOpcode::kFaddV: as_.Addpd(xn, xm); break;
@@ -1480,7 +1479,7 @@
           }
           // .2S (q=0, FP32 only) zeroes the upper 64 bits of the destination.
           if (!args.q) MaskLow64(xn);
-          StoreVReg(args.rd, xn);
+          StoreFpResult(args.rd, xn, args.q ? 16 : 8);
           return;
         }
         if (!host_platform::kHasF16C) { Undefined(); return; }
@@ -2327,9 +2326,23 @@
           }
           return;
         }
-        if (!host_platform::kHasFMA) { success_ = false; return; }
         const bool is_double = (args.size & 1);
         if (is_double && !args.q) { success_ = false; return; }
+        if (!host_platform::kHasFMA) {
+          if (is_double) {
+            success_ = false;
+            return;
+          }
+          EmitFmaSingle(PackFmaSingleArgs(args.rd,
+                                          args.rn,
+                                          args.rm,
+                                          args.rd,
+                                          args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmlsV,
+                                          false,
+                                          /*rm_lane=*/0,
+                                          args.q ? 2 : 1));
+          return;
+        }
 
         SimdRegister xmm_n = AllocTempSimdReg();
         SimdRegister xmm_m = AllocTempSimdReg();

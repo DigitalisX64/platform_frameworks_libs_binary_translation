@@ -468,9 +468,9 @@
   // The ARM ARM specifies the single multiply-add is computed without
   // intermediate rounding (one rounding for the whole fused operation).
   // x86 FMA3 (VFMADD231SS/SD and friends) has the same semantic, so this is
-  // the only sound JIT lowering.  Hosts without FMA3 fall back to the
-  // interpreter (which uses libc fma() / fmaf() — also single-rounded),
-  // not to a MUL+ADD pair (which would double-round).
+  // the preferred JIT lowering. Without FMA3, call a fused helper for S
+  // while keeping the rest of the region translated. A MUL+ADD pair
+  // would double-round.
   //
   // Mapping to x86 FMA231 form (dest = src1*src2 ± dest, ± from mnemonic;
   // load Ra into the dest slot, Rn into src1, Rm into src2):
@@ -492,6 +492,10 @@
       return;
     }
     if (!host_platform::kHasFMA) {
+      if (ftype == 0b00) {
+        EmitFmaSingle(PackFmaSingleArgs(rd, rn, rm, ra, o0 != o1, o1));
+        return;
+      }
       success_ = false;
       return;
     }
