@@ -243,6 +243,7 @@ void RemoveEligibleReadFlagsInLoopTree(MachineIR* machine_ir, LoopTreeNode* loop
           // RemoveReadFlags(machine_ir, ReadFlagsOptContext{bb, insn_it, flag_set_opt.value()});
           // The setter precedes the read. Resume from the previous node:
           // the read itself and any number of following copies can disappear.
+          CHECK(insn_it != bb->insn_list().begin());
           auto read = insn_it--;
           RemoveReadFlags(machine_ir, ReadFlagsOptContext{bb, read, flag_set_opt.value()});
           // endregion

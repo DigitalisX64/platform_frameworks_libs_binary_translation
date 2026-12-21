@@ -61,6 +61,8 @@ int CountCopies(MachineBasicBlock* bb) {
   return copies;
 }
 
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 TEST(MachineIRForwardCopiesTest, VexInputsUseOriginalValues) {
   Arena arena;
   MachineIR ir(&arena);
@@ -174,7 +176,6 @@ TEST(MachineIRForwardCopiesTest, PreserveEarlyClobberAndLiveOut) {
   EXPECT_EQ(mov->RegAt(1), live);
 }
 
-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 // Model the copies RenameVRegs inserts for the two paths of a fused B.cond.
 void CheckFlagCaptureAfterDCE(bool keep_store) {
   Arena arena;
@@ -309,6 +310,7 @@ TEST(MachineIRForwardCopiesTest, FoldNZCVOnlyOnUniqueIntegerEqualityEdge) {
   }
 }
 #endif
+// endregion
 
 TEST(MachineIRRenameCopyUsesOrderTest, UseOfRegisterTheSameInsnRedefines) {
   Arena arena;

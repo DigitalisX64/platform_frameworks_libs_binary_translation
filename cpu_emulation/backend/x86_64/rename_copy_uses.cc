@@ -25,6 +25,7 @@
 namespace berberis::x86_64 {
 
 // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 namespace {
 
 // CBZ/CBNZ test the same value twice. Treat the two operands as one
@@ -124,6 +125,7 @@ void ForwardSingleUseCopies(MachineIR* ir) {
     }
   }
 }
+#endif
 // endregion
 
 MachineReg RenameCopyUsesMap::Get(MachineReg reg) const {

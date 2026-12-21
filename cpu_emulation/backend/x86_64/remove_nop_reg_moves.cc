@@ -21,6 +21,7 @@ bool IsNopRegMove(const berberis::MachineInsn* insn) {
   return insn->RegAt(0).IsHardReg() && insn->RegAt(0) == insn->RegAt(1);
 }
 
+// region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 // At the end of a block EOR/AND/ORR followed by CBZ/CBNZ can use the
 // logic instruction's ZF directly. After allocation the copies between
@@ -62,15 +63,18 @@ void RemoveRedundantZeroTest(MachineInsnList& insns) {
   }
 }
 #endif
+// endregion
 
 }  // namespace
 
 void RemoveNopRegMoves(MachineIR* machine_ir) {
   for (auto* machine_bb : machine_ir->bb_list()) {
     machine_bb->insn_list().remove_if(IsNopRegMove);
+    // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
     RemoveRedundantZeroTest(machine_bb->insn_list());
 #endif
+    // endregion
   }
 }
 

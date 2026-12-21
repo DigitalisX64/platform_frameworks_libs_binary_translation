@@ -155,5 +155,18 @@ TEST_F(RegAllocSpillTest, PreservesRecoveryPointsAndSharedSlots) {
   EXPECT_EQ(reload_c->RegAt(1), c);
   EXPECT_EQ(second_b->RegAt(1), b);
 }
+
+TEST_F(RegAllocSpillTest, ForwardsReloadAfterDeadStoreElimination) {
+  const auto slot = SpillSlot();
+  Move(slot, MachineRegs::kR8);
+  builder.Gen<MovlRegImm>(MachineRegs::kR8, 1);
+  Move(slot, MachineRegs::kR9);
+  auto* reload = Move(MachineRegs::kRAX, slot);
+  builder.Gen<Jump>(kNullGuestAddr);
+  AllocRegs(&ir);
+  // Dead store erased (refs 3 -> 2), letting the remaining store->reload fold.
+  EXPECT_EQ(bb->insn_list().size(), 3u);
+  EXPECT_EQ(reload->RegAt(1), MachineRegs::kR9);
+}
 }  // namespace
 }  // namespace berberis::x86_64

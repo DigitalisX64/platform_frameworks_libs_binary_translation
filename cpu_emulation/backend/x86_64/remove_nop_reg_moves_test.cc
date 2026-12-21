@@ -18,6 +18,7 @@ constexpr auto kMachineRegXMM3 = MachineRegs::kXMM3;
 constexpr auto kMachineRegXMM4 = MachineRegs::kXMM4;
 constexpr auto kMachineRegXMM5 = MachineRegs::kXMM5;
 
+// region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 TEST(MachineIRRemoveNopRegMovesTest, LogicMayFeedMatchingRegisterZeroBranch) {
   for (int mode = 0; mode < 5; ++mode) {
@@ -50,6 +51,7 @@ TEST(MachineIRRemoveNopRegMovesTest, LogicMayFeedMatchingRegisterZeroBranch) {
   }
 }
 #endif
+// endregion
 
 TEST(MachineIRRemoveNopRegMovesTest, RemovesHostRegisterMovedToItself) {
   Arena arena;
