@@ -406,6 +406,7 @@ void LiteTranslator::FpNaNGuardSources(std::initializer_list<uint8_t> srcs,
   as_.Jcc(Assembler::Condition::kNotZero, *exit);
   recovery_exits_.push_back(
       {exit, GetInsnAddr(), CaptureModifiedRegs(), fp_dirty_, /*interpret=*/true});
+  FreeTempRegs();
 }
 
 void LiteTranslator::FpNaNGuardResult(uint8_t rd, bool is_double) {

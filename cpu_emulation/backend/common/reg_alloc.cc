@@ -149,16 +149,18 @@ void ForwardLocalSpills(MachineIR* ir) {
         continue;
       }
 
+      const size_t slot_idx = (slot.GetSpilledRegIndex() - first) / stride;
       // Writing a value straight back to the slot it came from changes
       // nothing, even if other blocks also use the slot.
       if (store != insns.begin()) {
         auto* prev = *std::prev(store);
         if (is_gp_copy(prev) && prev->RegAt(0) == src && prev->RegAt(1) == slot) {
+          --refs[slot_idx];
           insns.erase(store);
           continue;
         }
       }
-      const bool unique_pair = refs[(slot.GetSpilledRegIndex() - first) / stride] == 2;
+      const bool unique_pair = refs[slot_idx] == 2;
       auto next = it;
       for (int n = 0; n < 16 && next != insns.end(); ++n, ++next) {
         auto* op = *next;
@@ -169,6 +171,7 @@ void ForwardLocalSpills(MachineIR* ir) {
         // The first write to a private slot is dead if the next reference
         // unconditionally overwrites the same eight bytes in this block.
         if (is_gp_copy(op) && op->RegAt(0) == slot && x86_64::IsGReg(op->RegAt(1))) {
+          --refs[slot_idx];
           insns.erase(store);
           break;
         }

@@ -126,7 +126,9 @@ void RenameCopyUsesInBasicBlock(MachineBasicBlock* bb,
                                 DuplicateLiveOutsMap* duplicate_live_outs_map);
 void RenameCopyUses(MachineIR* machine_ir);
 // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 void ForwardSingleUseCopies(MachineIR* ir);
+#endif
 // endregion
 
 }  // namespace berberis::x86_64

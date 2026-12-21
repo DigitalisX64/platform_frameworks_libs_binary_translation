@@ -516,6 +516,7 @@ class LiteTranslator {
       reused = ForwardedFp();
       if (reused == n) std::swap(n, m);
     }
+    if (reused != no_simd_register) CHECK(reused == n || reused == m);
     auto load = [&](SimdRegister dst, unsigned v) {
       if (dst == reused) return;
       if (bytes == 4)
