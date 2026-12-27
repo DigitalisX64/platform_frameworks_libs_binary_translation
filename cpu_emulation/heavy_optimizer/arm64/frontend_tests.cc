@@ -16,6 +16,7 @@
 
 #include "gtest/gtest.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -37,6 +38,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+#include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/platform.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/test_utils/scoped_exec_region.h"
@@ -4867,6 +4869,81 @@ constexpr uint32_t AdvSimdThreeSame(
          (static_cast<uint32_t>(size) << 22) | (static_cast<uint32_t>(rm) << 16) |
          (static_cast<uint32_t>(opcode) << 11) | (static_cast<uint32_t>(rn) << 5) | rd;
 }
+
+// Both sources are initialized even when one is unused. Check the complete
+// destination, including the high 64 bits of a D result, and untouched inputs.
+void CheckThreeSameBothTiers(ThreadState* state,
+                             uint32_t insn,
+                             const void* n,
+                             const void* m,
+                             const void* expected) {
+  const GuestAddr pc = ToGuestAddr(&insn);
+  const GuestAddr end = pc + sizeof(insn);
+  const uint8_t rd = insn & 31;
+  for (bool heavy : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "insn=" << insn << " heavy=" << heavy);
+    std::memset(&state->cpu.v[0], 0xa5, 16);
+    std::memcpy(&state->cpu.v[1], n, 16);
+    std::memcpy(&state->cpu.v[2], m, 16);
+    state->cpu.insn_addr = pc;
+    if (heavy) {
+      ASSERT_TRUE(RunOneInstruction(state, end));
+    } else {
+      MachineCode mc;
+      auto [ok, next] = TryLiteTranslateRegion(pc, &mc, {.end_pc = end});
+      ASSERT_TRUE(ok);
+      ASSERT_EQ(next, end);
+      TranslationCache::GetInstance()->InvalidateGuestRange(pc, end + 4);
+      ScopedExecRegion exec(&mc);
+      TestingRunGeneratedCode(state, exec.get(), end);
+    }
+    EXPECT_EQ(state->cpu.insn_addr, end);
+    EXPECT_EQ(0, std::memcmp(&state->cpu.v[rd], expected, 16));
+    if (rd != 1) EXPECT_EQ(0, std::memcmp(&state->cpu.v[1], n, 16));
+    if (rd != 2) EXPECT_EQ(0, std::memcmp(&state->cpu.v[2], m, 16));
+  }
+}
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, NarrowPairwiseBothTiers) {
+  // Both signs, overflowing sums and distinct high halves. Overwrite a
+  // source, including the case in which all three registers are the same.
+  constexpr uint16_t n[] = {0x8000, 0x7fff, 0xff01, 0x0102, 0xffff, 0x8102, 0x2309, 0xde80};
+  constexpr uint16_t m[] = {0x1112, 0x9abc, 0xfefe, 0x0001, 0x7777, 0xffff, 0x8001, 0x4567};
+  constexpr uint8_t kMax = 0b10100, kMin = 0b10101, kAdd = 0b10111;
+  auto check = [&](auto lane, bool u, uint8_t op) {
+    using T = decltype(lane);
+    using Vector = std::array<T, 16 / sizeof(T)>;
+    Vector a, b;
+    std::memcpy(a.data(), n, 16);
+    std::memcpy(b.data(), m, 16);
+    for (bool q : {false, true}) {
+      for (uint8_t rm : {1, 2}) {
+        Vector expected{};
+        const size_t pairs = (q ? 8 : 4) / sizeof(T);
+        for (size_t i = 0; i < pairs * 2; ++i) {
+          const Vector& src = i < pairs || rm == 1 ? a : b;
+          T x = src[2 * (i % pairs)], y = src[2 * (i % pairs) + 1];
+          expected[i] = op == kAdd ? static_cast<T>(x + y)
+                                   : (op == kMax ? (x > y ? x : y) : (x < y ? x : y));
+        }
+        for (uint8_t rd : {0, 1, 2}) {
+          const uint32_t insn = AdvSimdThreeSame(q, u, sizeof(T) - 1, op, rd, 1, rm);
+          CheckThreeSameBothTiers(&state_, insn, n, m, expected.data());
+        }
+      }
+    }
+  };
+  check(uint8_t{}, false, kAdd);
+  for (uint8_t op : {kMax, kMin}) {
+    check(uint8_t{}, true, op);
+    check(int16_t{}, false, op);
+    if (host_platform::kHasSSE4_1) {
+      check(int8_t{}, false, op);
+      check(uint16_t{}, true, op);
+    }
+  }
+}
+
 // ADD (vector): U=0, opcode=10000.
 constexpr uint32_t AddVec(uint8_t size, bool q, uint8_t rd, uint8_t rn, uint8_t rm) {
   return AdvSimdThreeSame(q, /*u=*/false, size, /*opcode=*/0b10000, rd, rn, rm);
@@ -17353,7 +17430,42 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmgeVec4S) {
   EXPECT_EQ(VUpperHi64(&state_, 0), 0xFFFFFFFFFFFFFFFFULL);  // 2>=2 T, 7>=-1 T
 }
 
-// CMHI .16B (Q=1): unsigned > via sign-bias (GPR broadcast) + PCMPGTB.
+TEST_F(Arm64HeavyOptimizerFrontendTest, UnsignedVectorCompareBothTiers) {
+  // Include equality and neighbors on both sides of the sign boundary.
+  const uint32_t n[] = {0x80000000, 0x7fff80ff, 0x00008001, 0xffffffff};
+  const uint32_t m[] = {0x7fffffff, 0x7fff80ff, 0x00018000, 0xffff0000};
+  auto check = [&](auto lane, uint8_t size) {
+    using T = decltype(lane);
+    using Vector = std::array<T, 16 / sizeof(T)>;
+    Vector a, b;
+    std::memcpy(a.data(), n, 16);
+    std::memcpy(b.data(), m, 16);
+    for (bool q : {false, true}) {
+      if (!q && size == 3) continue;
+      for (bool strict : {false, true}) {
+        const uint8_t op = strict ? 0b00110 : 0b00111;
+        for (uint8_t rm : {1, 2}) {
+          const Vector& rhs = rm == 1 ? a : b;
+          Vector expected{};
+          for (size_t i = 0; i < (q ? 16 : 8) / sizeof(T); ++i) {
+            bool match = strict ? a[i] > rhs[i] : a[i] >= rhs[i];
+            expected[i] = match ? std::numeric_limits<T>::max() : 0;
+          }
+          for (uint8_t rd : {0, 1, 2}) {
+            const uint32_t insn = AdvSimdThreeSame(q, true, size, op, rd, 1, rm);
+            CheckThreeSameBothTiers(&state_, insn, n, m, expected.data());
+          }
+        }
+      }
+    }
+  };
+  check(uint8_t{}, 0);
+  check(uint16_t{}, 1);
+  check(uint32_t{}, 2);
+  if (host_platform::kHasSSE4_2) check(uint64_t{}, 3);
+}
+
+// CMHI .16B tests unsigned ordering across 0x7f / 0x80.
 TEST_F(Arm64HeavyOptimizerFrontendTest, CmhiVec16B) {
   static const uint32_t code[] = {CmhiVec(0b00, /*q=*/true, 0, 1, 2)};
   SetV128(&state_, 1, 0x55AA000110FF8000ULL, 0x0000000000000000ULL);
@@ -17367,8 +17479,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmhiVec16B) {
   EXPECT_EQ(VUpperHi64(&state_, 0), 0x0000000000000000ULL);  // 0 >u 0 all false
 }
 
-// CMHI .4S (Q=1): unsigned > via sign-bias (PSLLD imm) + PCMPGTD.
-// Exercises the newly added PslldXRegImm LIR op.
+// CMHI .4S includes equal lanes and values on either side of the sign bit.
 TEST_F(Arm64HeavyOptimizerFrontendTest, CmhiVec4S) {
   static const uint32_t code[] = {CmhiVec(0b10, /*q=*/true, 0, 1, 2)};
   SetV128(&state_, 1, 0x8000000000000005ULL, 0x00000000FFFFFFFFULL);  // [5,2^31,-1,0]
@@ -17382,7 +17493,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmhiVec4S) {
   EXPECT_EQ(VUpperHi64(&state_, 0), 0x0000000000000000ULL);  // 0xFFFFFFFF>0xFFFFFFFF F, 0>1 F
 }
 
-// CMHS .8H (Q=1): unsigned >= via sign-bias (PSLLW imm) + PCMPGTW + invert.
+// CMHS .8H also accepts equal lanes.
 TEST_F(Arm64HeavyOptimizerFrontendTest, CmhsVec8H) {
   static const uint32_t code[] = {CmhsVec(0b01, /*q=*/true, 0, 1, 2)};
   SetV128(&state_, 1, 0xFFFF000080000005ULL, 0x8000FFFF00000001ULL);
