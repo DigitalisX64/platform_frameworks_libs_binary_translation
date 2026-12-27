@@ -30052,7 +30052,6 @@ TEST_F(Arm64LiteTranslateRegionTest, FcmpDOrderedLess) {
 }
 
 // FCMPE D — signalling-NaN variant on D form: NZCV unchanged from FCMP D.
-// Confirms the FCMPE D dispatch routes through the same UCOMISD path.
 TEST_F(Arm64LiteTranslateRegionTest, FcmpeDUnorderedMatchesFcmp) {
   StoreFp64(state_.cpu, 1, std::nan(""));
   StoreFp64(state_.cpu, 2, 2.0);

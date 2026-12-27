@@ -1096,6 +1096,8 @@ class HeavyOptimizerFrontend {
   // Flags), then a PF>ZF>CF branch tree selects the leaf that writes cpu.flags.
   // Leaves the builder positioned at the tree's merge block.
   void EmitStoreArmFpNZCV(Register flags_vreg);
+  void EmitFpCompare(FpRegister n, FpRegister m, bool is_double, bool signal_nans);
+  void EmitFrinta(FpRegister input, bool is_double);
 
   [[nodiscard]] Register AllocTempReg() { return builder_.ir()->AllocVReg(); }
   [[nodiscard]] SimdReg AllocTempSimdReg() { return SimdReg{builder_.ir()->AllocVReg()}; }

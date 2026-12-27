@@ -1219,9 +1219,28 @@ void HeavyOptimizerFrontend::EmitStoreArmFpNZCV(Register flags_vreg) {
   builder_.StartBasicBlock(merge_bb);
 }
 
-// FCMP/FCMPE Sn/Dn, Sm/Dm (or #0.0). Mirrors lite_translator.h::FpCompare:
-// load lane 0 of the operands, UCOMIS{S,D}, then EmitStoreArmFpNZCV. S/D only;
-// FP16 (ftype 0b11) and the reserved ftype 0b10 bail to the lite tier.
+// COMIS signals invalid on either kind of NaN. UCOMIS only signals on sNaN.
+void HeavyOptimizerFrontend::EmitFpCompare(FpRegister n,
+                                           FpRegister m,
+                                           bool is_double,
+                                           bool signal_nans) {
+  Register flags = GetFlagsRegister();
+  auto lhs = n.machine_reg();
+  auto rhs = m.machine_reg();
+  if (signal_nans) {
+    if (is_double) {
+      GenRaw<x86_64::ComisdXRegXReg>(lhs, rhs, flags)->set_has_side_effects();
+    } else {
+      GenRaw<x86_64::ComissXRegXReg>(lhs, rhs, flags)->set_has_side_effects();
+    }
+  } else if (is_double) {
+    GenRaw<x86_64::UcomisdXRegXReg>(lhs, rhs, flags)->set_has_side_effects();
+  } else {
+    GenRaw<x86_64::UcomissXRegXReg>(lhs, rhs, flags)->set_has_side_effects();
+  }
+  EmitStoreArmFpNZCV(flags);
+}
+
 void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
   if (!success()) {
     return;
@@ -1231,7 +1250,7 @@ void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
     return;
   }
   if (args.ftype == 0b11) {
-    // FP16: widen both operands to FP32, then UCOMISS (mirrors lite FpCompare).
+    // FP16: widen both operands to FP32, then (U)COMISS (mirrors lite FpCompare).
     // FCMP Hn,#0.0 compares against +0.0 (a zeroed XMM widens to +0.0f). Bails
     // to lite/interp without host F16C.
     if (!host_platform::kHasF16C) {
@@ -1240,8 +1259,7 @@ void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
     }
     FpRegister n = EmitWidenHalfToF32(args.rn);
     FpRegister m = args.with_zero ? AllocZeroedSimdReg() : EmitWidenHalfToF32(args.rm);
-    Register flags = std::get<0>(Gen<x86_64::UcomissXRegXReg>(n.machine_reg(), m.machine_reg()));
-    EmitStoreArmFpNZCV(flags);
+    EmitFpCompare(n, m, false, args.signal_nans);
     return;
   }
   const bool is_double = (args.ftype == 0b01);
@@ -1249,12 +1267,7 @@ void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
   FpRegister xmm_n = GetVRegScalar(args.rn, is_double);
   FpRegister xmm_m = args.with_zero ? AllocZeroedSimdReg() : GetVRegScalar(args.rm, is_double);
 
-  Register flags = is_double
-                       ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(xmm_n.machine_reg(),
-                                                                  xmm_m.machine_reg()))
-                       : std::get<0>(Gen<x86_64::UcomissXRegXReg>(xmm_n.machine_reg(),
-                                                                  xmm_m.machine_reg()));
-  EmitStoreArmFpNZCV(flags);
+  EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
 }
 
 // FCCMP/FCCMPE: if `cond` holds do the FCMP compare + NZCV mapping, else write
@@ -1298,12 +1311,7 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
   auto emit_compare_path = [&]() {
     FpRegister xmm_n = is_half ? EmitWidenHalfToF32(args.rn) : GetVRegScalar(args.rn, is_double);
     FpRegister xmm_m = is_half ? EmitWidenHalfToF32(args.rm) : GetVRegScalar(args.rm, is_double);
-    Register flags = is_double
-                         ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(xmm_n.machine_reg(),
-                                                                    xmm_m.machine_reg()))
-                         : std::get<0>(Gen<x86_64::UcomissXRegXReg>(xmm_n.machine_reg(),
-                                                                    xmm_m.machine_reg()));
-    EmitStoreArmFpNZCV(flags);
+    EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
   };
 
   // AL/NV: always the compare path (no predicate branch). The compare path's
@@ -1542,8 +1550,7 @@ void HeavyOptimizerFrontend::EmitFcvtz(const Decoder::FpIntConvArgs& args,
   // would round the wrong way), then let the truncating cvtt + saturation ladder
   // below finish. NaN/±Inf pass through: their |bits| exceed the threshold, so
   // the addend is gated to 0 and the downstream NaN/overflow branches still fire.
-  // Mirrors the FP32/FP64 FRINTA branchless recipe in FpDataProc1 and lite's
-  // FCVTAS/AU path. Round into a private temp so the guest v[] slot is untouched.
+  // Mirrors lite's FCVTAS/AU path. Round into a private temp so the guest v[] slot is untouched.
   // The magnitude compare is a signed PCMPGT on |bits(x)| (top bit cleared, so
   // signed == unsigned).
   if (ties_away) {
@@ -5028,6 +5035,56 @@ void HeavyOptimizerFrontend::FpIntConversion(const Decoder::FpIntConvArgs& args)
   UndefinedReturningVoid();
 }
 
+// Like Lite's EmitFrinta. For r = nearest-even(x), change r only if
+// x - r == copysign(0.5, x). Subtract zero on equal lanes so infinities
+// do not raise invalid. The subtraction and both additions are exact.
+// Keep the ROUND even when the result is dead: it raises IOC for sNaN.
+// Other FRINTs also need the ROUND for IOC and, for FRINTX, IXC.
+void HeavyOptimizerFrontend::EmitFrinta(FpRegister input, bool is_double) {
+  MachineReg x = input.machine_reg();
+  MachineReg rounded = AllocTempSimdReg().machine_reg();
+  MachineReg sign = AllocOnesSimdReg().machine_reg();
+  MachineReg tmp = AllocTempSimdReg().machine_reg();
+  GenRaw<x86_64::MovdqaXRegXReg>(tmp, x);
+  MachineReg half;
+  if (is_double) {
+    half = AllocTempSimdReg().machine_reg();
+    GenRaw<x86_64::MovqXRegReg>(half, GetImm(uint64_t{0x3fe0000000000000}));
+    GenRaw<x86_64::PshufdXRegXRegImm>(half, half, int8_t{0x44});
+    GenRaw<x86_64::PsllqXRegImm>(sign, int8_t{63});
+    GenRaw<x86_64::RoundpdXRegXRegImm>(rounded, x, int8_t{0x08})->set_has_side_effects();
+    GenRaw<x86_64::PcmpeqqXRegXReg>(tmp, rounded);
+  } else {
+    half = AllocTempSimdReg().machine_reg();
+    GenRaw<x86_64::MovdXRegReg>(half, GetImm(uint64_t{0x3f000000}));
+    GenRaw<x86_64::PshufdXRegXRegImm>(half, half, int8_t{0});
+    GenRaw<x86_64::PslldXRegImm>(sign, int8_t{31});
+    GenRaw<x86_64::RoundpsXRegXRegImm>(rounded, x, int8_t{0x08})->set_has_side_effects();
+    GenRaw<x86_64::PcmpeqdXRegXReg>(tmp, rounded);
+  }
+  GenRaw<x86_64::PandXRegXReg>(sign, x);
+  GenRaw<x86_64::PandnXRegXReg>(tmp, rounded);
+  if (is_double) {
+    GenRaw<x86_64::SubpdXRegXReg>(x, tmp);
+    GenRaw<x86_64::PxorXRegXReg>(x, sign);
+    GenRaw<x86_64::PcmpeqqXRegXReg>(x, half);
+  } else {
+    GenRaw<x86_64::SubpsXRegXReg>(x, tmp);
+    GenRaw<x86_64::PxorXRegXReg>(x, sign);
+    GenRaw<x86_64::PcmpeqdXRegXReg>(x, half);
+  }
+  // Double the signed half or signed zero before adding it to r.
+  GenRaw<x86_64::PandXRegXReg>(x, half);
+  GenRaw<x86_64::PorXRegXReg>(x, sign);
+  if (is_double) {
+    GenRaw<x86_64::AddpdXRegXReg>(x, x);
+    GenRaw<x86_64::AddpdXRegXReg>(x, rounded);
+  } else {
+    GenRaw<x86_64::AddpsXRegXReg>(x, x);
+    GenRaw<x86_64::AddpsXRegXReg>(x, rounded);
+  }
+}
+
 // FMOV(reg) / FABS / FNEG for FP32 (ftype=00) and FP64 (ftype=01). These are
 // pure bit operations: copy (FMOV), sign-bit clear (FABS), sign-bit flip
 // (FNEG). Everything stays in the XMM domain — read the scalar into an XMM,
@@ -5084,36 +5141,18 @@ void HeavyOptimizerFrontend::FpDataProc1Lowering(const Decoder::FpDataProc1Args&
       }
       return;
     }
-    if (args.opcode == 0b001100) {
-      // FRINTA Hd,Hn (ties-away). Every FP16 magnitude is < 2^23, so — unlike the
-      // FP32/FP64 path — no magnitude gate is needed: add copysign(0.5f,x), then
-      // truncate. NaN/Inf pass through (add-to-NaN=NaN, trunc(Inf)=Inf). Mirrors
-      // the lite half FRINTA (no gate).
-      FpRegister w = EmitWidenHalfToF32(args.rn);   // [f32,+0,+0,+0]
-      FpRegister signbit = AllocTempSimdReg();
-      GenRaw<x86_64::MovdXRegReg>(signbit.machine_reg(), GetImm(uint64_t{0x80000000u}));
-      FpRegister addend = AllocTempSimdReg();
-      GenRaw<x86_64::MovdqaXRegXReg>(addend.machine_reg(), w.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(addend.machine_reg(), signbit.machine_reg());  // sign of x
-      FpRegister halfc = AllocTempSimdReg();
-      GenRaw<x86_64::MovdXRegReg>(halfc.machine_reg(), GetImm(uint64_t{0x3EFFFFFFu}));  // pred(0.5f): 0.5 rounds 0.4999.. up
-      GenRaw<x86_64::PorXRegXReg>(addend.machine_reg(), halfc.machine_reg());  // copysign(0.5,x)
-      GenRaw<x86_64::AddssXRegXReg>(w.machine_reg(), addend.machine_reg());
-      GenRaw<x86_64::RoundpsXRegXRegImm>(w.machine_reg(), w.machine_reg(), int8_t{0x03});
-      EmitNarrowF32ToHalfAndStore(args.rd, w);
-      return;
-    }
     // FSQRT / FRINT{N,P,M,Z,X,I} Hd,Hn.
     int8_t round_imm = 0;
     bool is_sqrt = false;
     switch (args.opcode) {
       case 0b000011: is_sqrt = true; break;         // FSQRT
-      case 0b001000: round_imm = int8_t{0x00}; break;  // FRINTN
-      case 0b001001: round_imm = int8_t{0x02}; break;  // FRINTP
-      case 0b001010: round_imm = int8_t{0x01}; break;  // FRINTM
-      case 0b001011: round_imm = int8_t{0x03}; break;  // FRINTZ
-      case 0b001110: round_imm = int8_t{0x00}; break;  // FRINTX
-      case 0b001111: round_imm = int8_t{0x08}; break;  // FRINTI
+      case 0b001100: break;                            // FRINTA
+      case 0b001000: round_imm = int8_t{0x08}; break;  // FRINTN
+      case 0b001001: round_imm = int8_t{0x0A}; break;  // FRINTP
+      case 0b001010: round_imm = int8_t{0x09}; break;  // FRINTM
+      case 0b001011: round_imm = int8_t{0x0B}; break;  // FRINTZ
+      case 0b001110: round_imm = int8_t{0x04}; break;  // FRINTX
+      case 0b001111: round_imm = int8_t{0x0C}; break;  // FRINTI
       default:
         UndefinedReturningVoid();
         return;
@@ -5121,8 +5160,11 @@ void HeavyOptimizerFrontend::FpDataProc1Lowering(const Decoder::FpDataProc1Args&
     FpRegister w = EmitWidenHalfToF32(args.rn);  // [f32,+0,+0,+0]
     if (is_sqrt) {
       GenRaw<x86_64::SqrtssXRegXReg>(w.machine_reg(), w.machine_reg());  // scalar; upper +0.0
+    } else if (args.opcode == 0b001100) {
+      EmitFrinta(w, /*is_double=*/false);
     } else {
-      GenRaw<x86_64::RoundpsXRegXRegImm>(w.machine_reg(), w.machine_reg(), round_imm);
+      GenRaw<x86_64::RoundpsXRegXRegImm>(w.machine_reg(), w.machine_reg(), round_imm)
+          ->set_has_side_effects();
     }
     EmitNarrowF32ToHalfAndStore(args.rd, w);
     return;
@@ -5261,96 +5303,39 @@ void HeavyOptimizerFrontend::FpDataProc1Lowering(const Decoder::FpDataProc1Args&
     return;
   }
 
-  // FRINT{N,M,P,Z,X,I} (round float to integral float): a single ROUNDSD (D)
-  // / ROUNDPS-on-lane-0 (S — the backend has no scalar ROUNDSS, but SetVReg
-  // Scalar commits only lane 0 so the packed round is safe) with the matching
-  // rounding-mode immediate. FRINT keeps its result in the FP register, so —
-  // unlike the FCVT* integer converts — there is no saturation fix-up; one
-  // ROUND handles every finite/NaN/±Inf/signed-zero value. FRINTA (ties-to-
-  // away, 0b001100) has no native ROUND* imm; it is handled just below via the
-  // copysign(0.5)+truncate sequence with a magnitude gate. Mirrors
-  // lite_translator.h::FpDataProc1's FP32/FP64 FRINT switch (FRINTN->0x00,
-  // FRINTP->0x02, FRINTM->0x01, FRINTZ->0x03, FRINTX->0x00, FRINTI->0x08).
+  // Only FRINTX reports inexact. FRINTX and FRINTI follow MXCSR.RC.
   {
     int8_t round_imm = 0;
     bool is_frint = true;
     switch (args.opcode) {
-      case 0b001000: round_imm = int8_t{0x00}; break;  // FRINTN (nearest-even)
-      case 0b001001: round_imm = int8_t{0x02}; break;  // FRINTP (toward +inf)
-      case 0b001010: round_imm = int8_t{0x01}; break;  // FRINTM (toward -inf)
-      case 0b001011: round_imm = int8_t{0x03}; break;  // FRINTZ (toward zero)
-      case 0b001110: round_imm = int8_t{0x00}; break;  // FRINTX (FPCR; RNE)
-      case 0b001111: round_imm = int8_t{0x08}; break;  // FRINTI (SAE+RNE)
+      case 0b001100: break;                            // FRINTA
+      case 0b001000: round_imm = int8_t{0x08}; break;  // FRINTN (nearest-even)
+      case 0b001001: round_imm = int8_t{0x0A}; break;  // FRINTP (toward +inf)
+      case 0b001010: round_imm = int8_t{0x09}; break;  // FRINTM (toward -inf)
+      case 0b001011: round_imm = int8_t{0x0B}; break;  // FRINTZ (toward zero)
+      case 0b001110: round_imm = int8_t{0x04}; break;  // FRINTX (FPCR)
+      case 0b001111: round_imm = int8_t{0x0C}; break;  // FRINTI (FPCR, suppress inexact)
       default: is_frint = false; break;
     }
     if (is_frint) {
       FpRegister val = GetVRegScalar(args.rn, is_double);
-      if (is_double) {
-        GenRaw<x86_64::RoundsdXRegXRegImm>(val.machine_reg(), val.machine_reg(), round_imm);
+      if (!is_double) {
+        // MOVSD also loaded lane 1. A packed ROUND must not signal on that lane.
+        GenRaw<x86_64::PslldqXRegImm>(val.machine_reg(), int8_t{12});
+        GenRaw<x86_64::PsrldqXRegImm>(val.machine_reg(), int8_t{12});
+      }
+      if (args.opcode == 0b001100) {
+        EmitFrinta(val, is_double);
+      } else if (is_double) {
+        GenRaw<x86_64::RoundsdXRegXRegImm>(val.machine_reg(), val.machine_reg(), round_imm)
+            ->set_has_side_effects();
       } else {
-        GenRaw<x86_64::RoundpsXRegXRegImm>(val.machine_reg(), val.machine_reg(), round_imm);
+        GenRaw<x86_64::RoundpsXRegXRegImm>(val.machine_reg(), val.machine_reg(), round_imm)
+            ->set_has_side_effects();
       }
       SetVRegScalar(args.rd, val, is_double);
       return;
     }
-  }
-
-  // FRINTA Sd/Dd, Sn/Dn (round to nearest, ties away from zero, opcode
-  // 0b001100): x86 has no ROUND* immediate for ties-away, so mirror
-  // lite_translator.h::FpDataProc1's copysign(0.5)+truncate trick, using the
-  // branchless SIMD magnitude gate from the FCVTAS/FCVTAU ties-away path in
-  // frontend.cc. Add copysign(0.5, x) then truncate toward zero (ROUND imm
-  // 0x03), gating the addend to 0 where |x| >= 2^23 (FP32) / 2^52 (FP64): at
-  // that magnitude x is already an integer and a 0.5 addend would round the
-  // wrong way. NaN/±Inf bits also exceed the threshold, so the addend is gated
-  // off and ROUND-toward-zero preserves them per the Intel SDM. The magnitude
-  // compare is a signed PCMPGT on |bits(x)| (top bit cleared, so signed ==
-  // unsigned). sign/absx use AllocZeroedSimdReg because they are self-PCMPEQ
-  // targets (a fresh AllocTempSimdReg vreg would trip the lifetime use-before-
-  // def CHECK).
-  if (args.opcode == 0b001100) {
-    FpRegister val = GetVRegScalar(args.rn, is_double);
-    FpRegister sign = AllocZeroedSimdReg();
-    FpRegister absx = AllocZeroedSimdReg();
-    FpRegister half = AllocTempSimdReg();
-    FpRegister thresh = AllocTempSimdReg();
-    if (is_double) {
-      // addend = copysign(0.5d, x) = (x & sign_bit) | bits(0.5d).
-      GenRaw<x86_64::PcmpeqdXRegXReg>(sign.machine_reg(), sign.machine_reg());
-      GenRaw<x86_64::PsllqXRegImm>(sign.machine_reg(), int8_t{63});  // 0x8000...0
-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), val.machine_reg());
-      GenRaw<x86_64::MovqXRegReg>(half.machine_reg(),
-                                  GetImm(uint64_t{0x3FDFFFFFFFFFFFFF}));  // pred(0.5d): 0.5 rounds 0.4999.. up
-      GenRaw<x86_64::PorXRegXReg>(sign.machine_reg(), half.machine_reg());
-      // gate = (|x| < 2^52) ? all-ones : 0, via thresh > |x|.
-      GenRaw<x86_64::PcmpeqdXRegXReg>(absx.machine_reg(), absx.machine_reg());
-      GenRaw<x86_64::PsrlqXRegImm>(absx.machine_reg(), int8_t{1});  // 0x7FFF...F
-      GenRaw<x86_64::PandXRegXReg>(absx.machine_reg(), val.machine_reg());
-      GenRaw<x86_64::MovqXRegReg>(thresh.machine_reg(),
-                                  GetImm(uint64_t{0x4330000000000000}));  // 2^52
-      GenRaw<x86_64::PcmpgtqXRegXReg>(thresh.machine_reg(), absx.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), thresh.machine_reg());
-      GenRaw<x86_64::AddpdXRegXReg>(val.machine_reg(), sign.machine_reg());
-      GenRaw<x86_64::RoundsdXRegXRegImm>(val.machine_reg(), val.machine_reg(), int8_t{0x03});
-    } else {
-      // addend = copysign(0.5f, x) = (x & sign_bit) | bits(0.5f).
-      GenRaw<x86_64::PcmpeqdXRegXReg>(sign.machine_reg(), sign.machine_reg());
-      GenRaw<x86_64::PslldXRegImm>(sign.machine_reg(), int8_t{31});  // 0x80000000
-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), val.machine_reg());
-      GenRaw<x86_64::MovdXRegReg>(half.machine_reg(), GetImm(uint64_t{0x3EFFFFFF}));  // pred(0.5f): 0.5 rounds 0.4999.. up
-      GenRaw<x86_64::PorXRegXReg>(sign.machine_reg(), half.machine_reg());
-      // gate = (|x| < 2^23) ? all-ones : 0, via thresh > |x|.
-      GenRaw<x86_64::PcmpeqdXRegXReg>(absx.machine_reg(), absx.machine_reg());
-      GenRaw<x86_64::PsrldXRegImm>(absx.machine_reg(), int8_t{1});  // 0x7FFFFFFF
-      GenRaw<x86_64::PandXRegXReg>(absx.machine_reg(), val.machine_reg());
-      GenRaw<x86_64::MovdXRegReg>(thresh.machine_reg(), GetImm(uint64_t{0x4B000000}));  // 2^23
-      GenRaw<x86_64::PcmpgtdXRegXReg>(thresh.machine_reg(), absx.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), thresh.machine_reg());
-      GenRaw<x86_64::AddpsXRegXReg>(val.machine_reg(), sign.machine_reg());
-      GenRaw<x86_64::RoundpsXRegXRegImm>(val.machine_reg(), val.machine_reg(), int8_t{0x03});
-    }
-    SetVRegScalar(args.rd, val, is_double);
-    return;
   }
 
   // FMOV / FABS / FNEG only. Anything else bails.
@@ -11815,130 +11800,48 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
       return;
     }
 
-    // FRINTN / FRINTM / FRINTP / FRINTZ / FRINTX / FRINTI V Vd.<T>, Vn.<T>
-    // (FP32 .2S/.4S) — round floating-point to integral floating-point with a
-    // fixed rounding mode. The result stays in FP, so unlike the FCVT*
-    // converts there is no int saturation fix-up: a single SSE4.1 ROUNDPS
-    // with the matching imm handles every finite/NaN/Inf/signed-zero lane.
-    // Branchless mirror of the validated lite lowering
-    // (lite_translator.h::AdvSimdTwoRegMisc kFrintnV.. path):
-    //   FRINTN -> imm=0x00 (nearest-even), FRINTM -> 0x01 (toward -inf),
-    //   FRINTP -> 0x02 (toward +inf), FRINTZ -> 0x03 (toward zero),
-    //   FRINTX/FRINTI -> 0x04 (use MXCSR; default RNE matches ARM's FPCR).
-    // FP64 .2D needs ROUNDPD (not allowlisted in the heavy backend) and FP16
-    // needs the F16C round-trip, so both bail to lite→interp, mirroring the
-    // lite FP32-only fast path used by the sibling FCVT* V converts.
+    case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
     case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
     case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
     case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV:
     case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV:
     case Decoder::AdvSimdTwoRegMiscOpcode::kFrintxV:
     case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV: {
-      int8_t round_imm;
-      switch (args.opcode) {
-        case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV: round_imm = int8_t{0x00}; break;
-        case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV: round_imm = int8_t{0x01}; break;
-        case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV: round_imm = int8_t{0x02}; break;
-        case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV: round_imm = int8_t{0x03}; break;
-        // FRINTX / FRINTI follow the current FPCR rounding mode; treat MXCSR
-        // (default RNE) as the canonical mode via the ROUND* "use MXCSR" bit.
-        default: round_imm = int8_t{0x04}; break;
-      }
+      using Op = Decoder::AdvSimdTwoRegMiscOpcode;
+      auto round = [&](FpRegister value, bool is_double) {
+        int8_t imm;
+        switch (args.opcode) {
+          case Op::kFrintaV: return EmitFrinta(value, is_double);
+          case Op::kFrintnV: imm = 0x08; break;
+          case Op::kFrintmV: imm = 0x09; break;
+          case Op::kFrintpV: imm = 0x0A; break;
+          case Op::kFrintzV: imm = 0x0B; break;
+          case Op::kFrintxV: imm = 0x04; break;
+          default: imm = 0x0C; break;  // FRINTI
+        }
+        auto x = value.machine_reg();
+        if (is_double) {
+          GenRaw<x86_64::RoundpdXRegXRegImm>(x, x, imm)->set_has_side_effects();
+        } else {
+          GenRaw<x86_64::RoundpsXRegXRegImm>(x, x, imm)->set_has_side_effects();
+        }
+      };
       if (args.is_fp16) {
-        // FP16 .4H/.8H FRINT* via F16C round-trip + ROUNDPS imm. Exact for FP16: an
-        // exact-FP16 input widened to FP32 is unchanged; ROUNDPS to integral gives an
-        // integer that is representable back in FP16 (values >=2048 are already integral,
-        // integers <2048 are representable), so the narrow is lossless. Mirrors lite.
         if (!host_platform::kHasF16C) { UndefinedReturningVoid(); return; }
         FpRegister lo = no_fp_register, hi = no_fp_register;
         EmitWidenHalfVec(vn_off, args.q, &lo, &hi);
-        GenRaw<x86_64::RoundpsXRegXRegImm>(lo.machine_reg(), lo.machine_reg(), round_imm);
-        if (args.q)
-          GenRaw<x86_64::RoundpsXRegXRegImm>(hi.machine_reg(), hi.machine_reg(), round_imm);
+        round(lo, false);
+        if (args.q) round(hi, false);
         EmitNarrowHalfVecAndStore(args.rd, lo, hi, args.q);
         return;
       }
-      if ((args.size & 1) == 1) {  // .2D needs ROUNDPD (not allowlisted) -> bail
-        UndefinedReturningVoid();
-        return;
-      }
       FpRegister xn = AllocTempSimdReg();
-      builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
-      GenRaw<x86_64::RoundpsXRegXRegImm>(xn.machine_reg(), xn.machine_reg(), round_imm);
-      SetVRegFull(args.rd, xn, args.q);
-      return;
-    }
-
-    // FRINTA V Vd.<T>, Vn.<T> (FP32 .2S/.4S) — round float to integral float,
-    // ties away from zero. x86 has no ROUNDPS immediate for ties-away, so
-    // mirror the validated lite vector lowering
-    // (lite_translator.h::AdvSimdTwoRegMisc kFrintaV FP32 path): per lane add
-    // copysign(0.5, x) then ROUNDPS toward zero (imm 0x03), gating the addend
-    // to 0 where |x| >= 2^23 (already an integer, where a 0.5 addend would
-    // round the wrong way; NaN/±Inf bits also exceed the threshold, so their
-    // addend is gated off and ROUND-toward-zero preserves them per the Intel
-    // SDM). The magnitude compare is a signed PCMPGTD on |bits(x)| (top bit
-    // cleared, so signed == unsigned). Unlike the scalar FRINTA the 0.5 and
-    // threshold constants must be broadcast across all 4 lanes (PSHUFD imm
-    // 0x00). sign/absx use AllocZeroedSimdReg (self-PCMPEQ targets). FP64 .2D
-    // needs PCMPGTQ + ROUNDPD (ROUNDPD not allowlisted in the heavy backend)
-    // and FP16 needs the F16C round-trip, so both bail to lite→interp,
-    // matching the sibling FRINT V and FCVTA V handlers.
-    case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV: {
-      if (args.is_fp16) {
-        // FP16 .4H/.8H FRINTA (ties away) via F16C round-trip: per lane add
-        // copysign(0.5f, x) then ROUNDPS toward zero (imm 0x03). Unlike the FP32 path,
-        // no |x|>=2^23 magnitude gate is needed: every FP16 magnitude is exactly
-        // representable in FP32 and either <2^11 (0.5 nudge exact) or already integral
-        // (nudge is a no-op, 0.5 < ulp). NaN/Inf survive add+trunc. Mirrors lite's FRINTA.
-        if (!host_platform::kHasF16C) { UndefinedReturningVoid(); return; }
-        FpRegister lo = no_fp_register, hi = no_fp_register;
-        EmitWidenHalfVec(vn_off, args.q, &lo, &hi);
-        FpRegister smask = AllocOnesSimdReg();
-        GenRaw<x86_64::PslldXRegImm>(smask.machine_reg(), int8_t{31});  // 0x80000000/dword
-        FpRegister half = AllocTempSimdReg();
-        GenRaw<x86_64::MovdXRegReg>(half.machine_reg(), GetImm(uint64_t{0x3EFFFFFF}));  // pred(0.5f): 0.5 rounds 0.4999.. up
-        GenRaw<x86_64::PshufdXRegXRegImm>(half.machine_reg(), half.machine_reg(), int8_t{0x00});
-        auto rinta = [&](FpRegister x) {
-          FpRegister t = AllocTempSimdReg();
-          GenRaw<x86_64::MovdqaXRegXReg>(t.machine_reg(), x.machine_reg());
-          GenRaw<x86_64::PandXRegXReg>(t.machine_reg(), smask.machine_reg());  // sign(x)
-          GenRaw<x86_64::PorXRegXReg>(t.machine_reg(), half.machine_reg());    // copysign(0.5,x)
-          GenRaw<x86_64::AddpsXRegXReg>(x.machine_reg(), t.machine_reg());
-          GenRaw<x86_64::RoundpsXRegXRegImm>(x.machine_reg(), x.machine_reg(), int8_t{0x03});
-        };
-        rinta(lo);
-        if (args.q) rinta(hi);
-        EmitNarrowHalfVecAndStore(args.rd, lo, hi, args.q);
-        return;
+      if (args.q) {
+        builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+      } else {
+        builder_.GenGetSimd<8>(xn.machine_reg(), vn_off);
       }
-      if ((args.size & 1) == 1) {  // .2D needs PCMPGTQ+ROUNDPD -> bail
-        UndefinedReturningVoid();
-        return;
-      }
-      FpRegister xn = AllocTempSimdReg();
-      FpRegister sign = AllocZeroedSimdReg();
-      FpRegister absx = AllocZeroedSimdReg();
-      FpRegister half = AllocTempSimdReg();
-      FpRegister thresh = AllocTempSimdReg();
-      builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
-      // addend = copysign(0.5f, x) = (x & 0x80000000) | 0.5f, per lane.
-      GenRaw<x86_64::PcmpeqdXRegXReg>(sign.machine_reg(), sign.machine_reg());
-      GenRaw<x86_64::PslldXRegImm>(sign.machine_reg(), int8_t{31});  // 0x80000000
-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::MovdXRegReg>(half.machine_reg(), GetImm(uint64_t{0x3EFFFFFF}));  // pred(0.5f): 0.5 rounds 0.4999.. up
-      GenRaw<x86_64::PshufdXRegXRegImm>(half.machine_reg(), half.machine_reg(), int8_t{0x00});
-      GenRaw<x86_64::PorXRegXReg>(sign.machine_reg(), half.machine_reg());
-      // gate = (|x| < 2^23) ? all-ones : 0, via thresh > |x| (signed PCMPGTD).
-      GenRaw<x86_64::PcmpeqdXRegXReg>(absx.machine_reg(), absx.machine_reg());
-      GenRaw<x86_64::PsrldXRegImm>(absx.machine_reg(), int8_t{1});  // 0x7FFFFFFF
-      GenRaw<x86_64::PandXRegXReg>(absx.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::MovdXRegReg>(thresh.machine_reg(), GetImm(uint64_t{0x4B000000}));  // 2^23
-      GenRaw<x86_64::PshufdXRegXRegImm>(thresh.machine_reg(), thresh.machine_reg(), int8_t{0x00});
-      GenRaw<x86_64::PcmpgtdXRegXReg>(thresh.machine_reg(), absx.machine_reg());
-      GenRaw<x86_64::PandXRegXReg>(sign.machine_reg(), thresh.machine_reg());
-      GenRaw<x86_64::AddpsXRegXReg>(xn.machine_reg(), sign.machine_reg());
-      GenRaw<x86_64::RoundpsXRegXRegImm>(xn.machine_reg(), xn.machine_reg(), int8_t{0x03});
+      round(xn, (args.size & 1) == 1);
       SetVRegFull(args.rd, xn, args.q);
       return;
     }

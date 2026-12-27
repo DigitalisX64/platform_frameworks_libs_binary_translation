@@ -2567,6 +2567,7 @@
     },
     {
       "encodings": {
+        "Comisd": { "opcodes": [ "66", "0F", "2F" ] },
         "Ucomisd": { "opcodes": [ "66", "0F", "2E" ] }
       },
       "args": [
@@ -2577,6 +2578,7 @@
     },
     {
       "encodings": {
+        "Comiss": { "opcodes": [ "0F", "2F" ] },
         "Ucomiss": { "opcodes": [ "0F", "2E" ] }
       },
       "args": [

@@ -17,6 +17,10 @@
 #ifndef BERBERIS_GUEST_OS_PRIMITIVES_ARM64_GUEST_CONTEXT_ARCH_H_
 #define BERBERIS_GUEST_OS_PRIMITIVES_ARM64_GUEST_CONTEXT_ARCH_H_
 
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
+
 #include <signal.h>  // stack_t
 
 #include <cstdint>
@@ -38,6 +42,11 @@ class GuestContext {
   void Save(const CPUState* cpu) {
     // Save everything.
     cpu_ = *cpu;
+#if defined(__x86_64__)
+    // Guest FPSR reads also include pending host arithmetic flags, except DE.
+    mxcsr_ = _mm_getcsr();
+    cpu_.emulated_fpsr |= (mxcsr_ & 1u) | ((mxcsr_ >> 1) & 0x1eu);
+#endif
 
     // Save context.
     memset(&ctx_, 0, sizeof(ctx_));
@@ -60,13 +69,7 @@ class GuestContext {
         reinterpret_cast<Guest_fpsimd_context*>(ctx_.uc_mcontext.__reserved);
     fpsimd->head.magic = FPSIMD_MAGIC;
     fpsimd->head.size = sizeof(Guest_fpsimd_context);
-    // FPSR bit layout (ARM ARM C5.2.8): bits[31:27]=N,Z,C,V,QC; bit[7]=IDC;
-    // bit[4]=IXC; etc. Bionic-built handlers reading uc_mcontext FPSIMD see
-    // QC (saturation) — populated when SIMD ops saturate — as well as IDC
-    // for the emulated input-denormal flag. We don't currently emulate the
-    // arithmetic exception bits beyond IDC, so this is the full set of FPSR
-    // bits we can faithfully report.
-    fpsimd->fpsr = cpu->emulated_fpsr;
+    fpsimd->fpsr = cpu_.emulated_fpsr;
     fpsimd->fpcr = cpu->cached_fpcr;
     static_assert(sizeof(cpu->v) == sizeof(fpsimd->vregs));
     memcpy(fpsimd->vregs, cpu->v, sizeof(fpsimd->vregs));
@@ -93,6 +96,24 @@ class GuestContext {
       cpu->emulated_fpsr = fpsimd->fpsr;
       cpu->cached_fpcr = fpsimd->fpcr;
     }
+#if defined(__x86_64__)
+    // Interrupted host code can have a different rounding mode or flush mode.
+    // Apply only the fields that the handler actually changed.
+    uint32_t mxcsr = mxcsr_;
+    const uint32_t changed = cpu->cached_fpcr ^ cpu_.cached_fpcr;
+    if (changed & (3u << 22)) {
+      constexpr uint32_t modes[] = {_MM_ROUND_NEAREST, _MM_ROUND_UP, _MM_ROUND_DOWN, _MM_ROUND_TOWARD_ZERO};
+      mxcsr = (mxcsr & ~_MM_ROUND_MASK) | modes[(cpu->cached_fpcr >> 22) & 3u];
+    }
+    if (changed & (1u << 24)) {
+      constexpr uint32_t kFtzDaz = (1u << 15) | (1u << 6);
+      mxcsr = cpu->cached_fpcr & (1u << 24) ? mxcsr | kFtzDaz : mxcsr & ~kFtzDaz;
+    }
+    // Otherwise MRS FPSR would bring back flags cleared in the signal frame.
+    const uint32_t cleared = cpu_.emulated_fpsr & ~cpu->emulated_fpsr;
+    mxcsr &= ~((cleared & 1u) | ((cleared & 0x1eu) << 1));
+    _mm_setcsr(mxcsr);
+#endif
   }
 
   void* ptr() { return &ctx_; }
@@ -173,6 +194,9 @@ class GuestContext {
 
   Guest_ucontext ctx_;
   CPUState cpu_;
+#if defined(__x86_64__)
+  uint32_t mxcsr_;
+#endif
 };
 
 }  // namespace berberis

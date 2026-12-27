@@ -39,6 +39,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/interpreter.h"
+#include "berberis/runtime_primitives/platform.h"
 
 namespace berberis {
 namespace {
@@ -124,6 +125,66 @@ TEST_F(Arm64InterpreterOnlyTest, FmaSingleZeroAndNaNs) {
 }
 
 #if defined(__x86_64__)
+TEST_F(Arm64InterpreterOnlyTest, DoubleFmaAtBinadeBoundary) {
+  if (!host_platform::kHasFMA || !host_platform::kHasAVX) GTEST_SKIP();
+  SetVReg(0, 0x3ff0000000000000, 0);
+  SetVReg(1, 0x40e4efa41f6e3378, 0);
+  SetVReg(2, 0xbb9c39f7288f311e, 0);
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(_MM_MASK_MASK);
+  Interpret(0x1f420020);  // FMADD D0, D1, D2, D0
+  const auto flags = _mm_getcsr() & _MM_EXCEPT_MASK;
+  _mm_setcsr(saved);
+  EXPECT_VREG(0, 0x3fefffffffffffffULL, 0u);
+  EXPECT_EQ(flags, _MM_EXCEPT_INEXACT);
+}
+
+// A signaling second operand wins over a quiet first operand. Keep even payloads to catch
+// accidental changes to the least significant bit when narrowing the result to half.
+TEST_F(Arm64InterpreterOnlyTest, BinaryNaNSelectionAndNegation) {
+  auto check = [&](uint32_t insn, uint64_t lo, uint64_t hi = 0, uint32_t fpsr = 1) {
+    SCOPED_TRACE(insn);
+    const auto saved = _mm_getcsr();
+    Interpret(0xd51b443f);  // msr fpsr, xzr
+    Interpret(insn);
+    Interpret(0xd53b4420);  // mrs x0, fpsr
+    _mm_setcsr(saved);
+    EXPECT_VREG(0, lo, hi);
+    EXPECT_EQ(state_.cpu.x[0], fpsr);
+  };
+
+  SetVReg(1, 0x7e127e127e127e12ULL, 0);
+  SetVReg(2, 0xfc22fc22fc22fc22ULL, 0);
+  // FMUL, FDIV, FADD, FSUB and FMUL by element, scalar H and vector .4H.
+  for (auto insn : {0x1ee20820u, 0x1ee21820u, 0x1ee22820u, 0x1ee23820u, 0x5f029020u}) {
+    check(insn, 0xfe22u);
+  }
+  for (auto insn : {0x2e421c20u, 0x2e423c20u, 0x0e421420u, 0x0ec21420u, 0x0f029020u}) {
+    check(insn, 0xfe22fe22fe22fe22ULL);
+  }
+  check(0x1ee28820u, 0x7e22u);  // fnmul h0, h1, h2
+
+  SetVReg(1, 0x7fc000127fc00012ULL, 0);
+  SetVReg(2, 0xff800022u, 0);
+  check(0x5f829020u, 0xffc00022u);             // fmul s0, s1, v2.s[0]
+  check(0x0f829020u, 0xffc00022ffc00022ULL);  // fmul v0.2s, v1.2s, v2.s[0]
+  check(0x1e228820u, 0x7fc00022u);             // fnmul s0, s1, s2
+
+  constexpr uint64_t kQuiet = 0x7ff8000000000012ULL;
+  constexpr uint64_t kSignaling = 0xfff0000000000022ULL;
+  constexpr uint64_t kQuieted = 0xfff8000000000022ULL;
+  SetVReg(1, kQuiet, kQuiet);
+  SetVReg(2, kQuiet, kSignaling);
+  check(0x5fc29820u, kQuieted);            // fmul d0, d1, v2.d[1]
+  check(0x4fc29820u, kQuieted, kQuieted);  // fmul v0.2d, v1.2d, v2.d[1]
+  SetVReg(2, kSignaling, 0);
+  check(0x1e628820u, 0x7ff8000000000022ULL);  // fnmul d0, d1, d2
+  SetVReg(2, kQuieted, 0);
+  check(0x1e628820u, 0xfff8000000000012ULL, 0, 0);  // Two quiet NaNs: negate the first.
+  state_.cpu.cached_fpcr = 1u << 25;
+  check(0x1e628820u, 0xfff8000000000000ULL, 0, 0);  // DN: negate the default NaN.
+}
+
 TEST_F(Arm64InterpreterOnlyTest, FpsrDenormalInputNeedsFlush) {
   // MXCSR.DE can be raised by CVTSS2SD when FZ is clear. Arm IDC
   // needs an actual input flush. An existing IDC is sticky.
