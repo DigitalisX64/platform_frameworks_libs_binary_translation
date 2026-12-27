@@ -22,6 +22,45 @@
 // Methods:
 //   AdvSimdThreeSame
 
+  // The odd lane of each pair holds the result. Extend its raw bits to
+  // the input range of PACKUSWB or PACKSSDW so neither pack can saturate.
+  template <typename Combine>
+  void EmitNarrowPairwise(const Decoder::AdvSimdThreeSameArgs& args, Combine combine) {
+    SimdRegister xn = AllocTempSimdReg();
+    SimdRegister xm = args.rn == args.rm ? xn : AllocTempSimdReg();
+    SimdRegister even = AllocTempSimdReg();
+    if (!success()) return;
+    LoadVReg(xn, args.rn);
+    if (args.rn != args.rm) LoadVReg(xm, args.rm);
+    // Both D inputs fit in one vector. Identical Q inputs also need only one fold.
+    if (!args.q) as_.Punpcklqdq(xn, xm);
+    auto fold = [&](SimdRegister x) {
+      as_.Movdqa(even, x);
+      if (args.size == 0) {
+        as_.Psllw(even, int8_t{8});
+        combine(x, even);
+        as_.Psrlw(x, int8_t{8});
+      } else {
+        as_.Pslld(even, int8_t{16});
+        combine(x, even);
+        as_.Psrad(x, int8_t{16});
+      }
+    };
+    fold(xn);
+    if (args.q && args.rn != args.rm) {
+      fold(xm);
+    } else {
+      xm = xn;
+    }
+    if (args.size == 0) {
+      as_.Packuswb(xn, xm);
+    } else {
+      as_.Packssdw(xn, xm);
+    }
+    if (!args.q) MaskLow64(xn);
+    StoreVReg(args.rd, xn);
+  }
+
   void AdvSimdThreeSameLowering(const Decoder::AdvSimdThreeSameArgs& args) {
     // JIT for common SIMD three-same ops.
     //
@@ -475,54 +514,23 @@
       //     pair-then-concat layout as ARM).
       //   * 4H Q=0 / 2S Q=0 use PHADDW/PHADDD then PSHUFD imm 0x08 to gather
       //     {xn pair-lo, xm pair-lo} into the low 64 bits before MaskLow64.
-      //   * 16B Q=1 / 8B Q=0 have no PHADDB; emulate via PSRLW-8 + PADDB on
-      //     each operand (even bytes hold pair sums), truncate each halfword
-      //     to its low byte, then PACKUSWB to compact bytes. Q=0 additionally
-      //     uses PUNPCKLDQ to interleave Vn's low dword with Vm's low dword.
+      //   * 16B and 8B use wrapping PADDB before packing the pair sums.
       //   * 2D Q=1 has no PHADDQ; emulate via PSHUFD-0xEE (move high qword
       //     into low qword position), PADDQ, then PUNPCKLQDQ to combine.
       //     2D Q=0 (.1D) is reserved by ARM — bail.
       case Decoder::AdvSimdThreeSameOpcode::kAddp: {
+        if (args.size == 0) {
+          EmitNarrowPairwise(args, [&](SimdRegister dst, SimdRegister src) {
+            as_.Paddb(dst, src);
+          });
+          return;
+        }
         SimdRegister xn = AllocTempSimdReg();
         SimdRegister xm = AllocTempSimdReg();
         if (!success()) { return; }
         LoadVReg(xn, args.rn);
         LoadVReg(xm, args.rm);
         switch (args.size) {
-          case 0b00: {
-            // Byte lanes: emulate byte-pairwise via halfword PSRLW + PADDB.
-            SimdRegister tmp_n = AllocTempSimdReg();
-            SimdRegister tmp_m = AllocTempSimdReg();
-            if (!success()) { return; }
-            as_.Movdqa(tmp_n, xn);
-            as_.Movdqa(tmp_m, xm);
-            // PSRLW(8): each halfword now has original high byte in low position,
-            // zero in high position.
-            as_.Psrlw(tmp_n, int8_t{8});
-            as_.Psrlw(tmp_m, int8_t{8});
-            // PADDB: even-indexed bytes now hold pair sums (low byte truncated).
-            as_.Paddb(xn, tmp_n);
-            as_.Paddb(xm, tmp_m);
-            // Truncate each halfword to its low byte (clear the junk odd bytes).
-            as_.Psllw(xn, int8_t{8});
-            as_.Psrlw(xn, int8_t{8});
-            as_.Psllw(xm, int8_t{8});
-            as_.Psrlw(xm, int8_t{8});
-            if (args.q) {
-              // 16B: pack 8 halfwords from each into bytes [xn|xm].
-              as_.Packuswb(xn, xm);
-            } else {
-              // 8B: only the first 4 halfwords of each are meaningful (the
-              // upper 4 came from the don't-care upper halves of Vn/Vm).
-              // Pack each separately into low 8 bytes, then interleave dwords:
-              //   PUNPCKLDQ -> [xn_lo32, xm_lo32, xn_hi32, xm_hi32].
-              // MaskLow64 below zeros the junk upper 64 bits.
-              as_.Packuswb(xn, xn);
-              as_.Packuswb(xm, xm);
-              as_.Punpckldq(xn, xm);
-            }
-            break;
-          }
           case 0b01: {
             // Halfword lanes: PHADDW pairs adjacent halfwords with ARM's
             // concat-then-pair layout for Q=1.
@@ -1048,52 +1056,72 @@
         StoreVReg(args.rd, xn);
         return;
       }
-      case Decoder::AdvSimdThreeSameOpcode::kCmhi: {
-        // CMHI Vd, Vn, Vm: lane-wise unsigned greater-than.  x86 has no
-        // unsigned vector compare, so flip the per-lane sign bit in both
-        // operands (XOR with 0x80…) and then use the signed PCMPGT*: this
-        // converts the unsigned ordering into the signed ordering that
-        // PCMPGT* implements.  64-bit lanes need SSE4.2.
+      case Decoder::AdvSimdThreeSameOpcode::kCmhi:
+      case Decoder::AdvSimdThreeSameOpcode::kCmhs: {
         if (args.size == 0b11 && !host_platform::kHasSSE4_2) {
           Undefined(); return;
         }
         SimdRegister xn = AllocTempSimdReg();
         SimdRegister xm = AllocTempSimdReg();
-        SimdRegister sign = AllocTempSimdReg();
-        if (!success()) { return; }
+        if (!success()) return;
         LoadVReg(xn, args.rn);
         LoadVReg(xm, args.rm);
-        as_.Pcmpeqd(sign, sign);  // 0xFFFFFFFF per dword.
-        switch (args.size) {
-          case 0b00: {
-            // Need 0x80 in every byte.  Build via a GPR broadcast since
-            // there's no PSLLB shift on x86.
-            Register tmp = AllocTempReg();
-            if (tmp == Assembler::no_register) { Undefined(); return; }
-            as_.Movq(tmp, int64_t{static_cast<int64_t>(0x8080808080808080ULL)});
-            as_.Movq(sign, tmp);
-            as_.Punpcklqdq(sign, sign);
-            break;
+        const bool strict = args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmhi;
+        if (args.size == 0 || (args.size < 3 && host_platform::kHasSSE4_1)) {
+          // For CMHS, n >= m iff min(n, m) == m. For CMHI, invert m >= n.
+          // PMINUB is SSE2. PMINUW and PMINUD require SSE4.1.
+          SimdRegister dst = strict ? xm : xn;
+          SimdRegister src = strict ? xn : xm;
+          switch (args.size) {
+            case 0:
+              as_.Pminub(dst, src);
+              as_.Pcmpeqb(dst, src);
+              break;
+            case 1:
+              as_.Pminuw(dst, src);
+              as_.Pcmpeqw(dst, src);
+              break;
+            case 2:
+              as_.Pminud(dst, src);
+              as_.Pcmpeqd(dst, src);
+              break;
           }
-          case 0b01: as_.Psllw(sign, int8_t{15}); break;
-          case 0b10: as_.Pslld(sign, int8_t{31}); break;
-          case 0b11: as_.Psllq(sign, int8_t{63}); break;
+          if (strict) {
+            as_.Pcmpeqd(src, src);
+            as_.Pxor(dst, src);
+          }
+          if (!args.q) MaskLow64(dst);
+          StoreVReg(args.rd, dst);
+          return;
+        }
+        // No PMINU at this width. Flip sign bits before signed PCMPGT.
+        SimdRegister sign = AllocTempSimdReg();
+        if (!success()) return;
+        as_.Pcmpeqd(sign, sign);
+        switch (args.size) {
+          case 1: as_.Psllw(sign, int8_t{15}); break;
+          case 2: as_.Pslld(sign, int8_t{31}); break;
+          case 3: as_.Psllq(sign, int8_t{63}); break;
           default: Undefined(); return;
         }
         as_.Pxor(xn, sign);
         as_.Pxor(xm, sign);
+        SimdRegister dst = strict ? xn : xm;
+        SimdRegister src = strict ? xm : xn;
         switch (args.size) {
-          case 0b00: as_.Pcmpgtb(xn, xm); break;
-          case 0b01: as_.Pcmpgtw(xn, xm); break;
-          case 0b10: as_.Pcmpgtd(xn, xm); break;
-          case 0b11: as_.Pcmpgtq(xn, xm); break;
+          case 1: as_.Pcmpgtw(dst, src); break;
+          case 2: as_.Pcmpgtd(dst, src); break;
+          case 3: as_.Pcmpgtq(dst, src); break;
           default: Undefined(); return;
         }
-        if (!args.q) MaskLow64(xn);
-        StoreVReg(args.rd, xn);
+        if (!strict) {
+          as_.Pcmpeqd(sign, sign);
+          as_.Pxor(dst, sign);
+        }
+        if (!args.q) MaskLow64(dst);
+        StoreVReg(args.rd, dst);
         return;
       }
-      // CMGE/CMHS vector via PCMPGT + invert (sign-flip for CMHS)
       case Decoder::AdvSimdThreeSameOpcode::kCmge: {
         // CMGE Vd, Vn, Vm: lane-wise signed greater-than-or-equal.
         // x86 has no PCMPGE; compute NOT(Vm > Vn) instead, since
@@ -1119,52 +1147,6 @@
         }
         as_.Pcmpeqd(ones, ones);  // 0xFFFFFFFF per dword (== all-ones).
         as_.Pxor(xm, ones);
-        if (!args.q) MaskLow64(xm);
-        StoreVReg(args.rd, xm);
-        return;
-      }
-      case Decoder::AdvSimdThreeSameOpcode::kCmhs: {
-        // CMHS Vd, Vn, Vm: lane-wise unsigned greater-than-or-equal.
-        // Same shape as CMGE, but flip per-lane sign bits on both operands
-        // first to map unsigned ordering onto the signed PCMPGT*.
-        // 64-bit lanes need SSE4.2.
-        if (args.size == 0b11 && !host_platform::kHasSSE4_2) {
-          Undefined(); return;
-        }
-        SimdRegister xn = AllocTempSimdReg();
-        SimdRegister xm = AllocTempSimdReg();
-        SimdRegister sign = AllocTempSimdReg();
-        if (!success()) { return; }
-        LoadVReg(xn, args.rn);
-        LoadVReg(xm, args.rm);
-        as_.Pcmpeqd(sign, sign);  // 0xFFFFFFFF per dword; specialized below.
-        switch (args.size) {
-          case 0b00: {
-            // Need 0x80 in every byte (no PSLLB on x86).
-            Register tmp = AllocTempReg();
-            if (tmp == Assembler::no_register) { Undefined(); return; }
-            as_.Movq(tmp, int64_t{static_cast<int64_t>(0x8080808080808080ULL)});
-            as_.Movq(sign, tmp);
-            as_.Punpcklqdq(sign, sign);
-            break;
-          }
-          case 0b01: as_.Psllw(sign, int8_t{15}); break;
-          case 0b10: as_.Pslld(sign, int8_t{31}); break;
-          case 0b11: as_.Psllq(sign, int8_t{63}); break;
-          default: Undefined(); return;
-        }
-        as_.Pxor(xn, sign);
-        as_.Pxor(xm, sign);
-        // Reuse `sign` as the all-ones invert mask after this point.
-        switch (args.size) {
-          case 0b00: as_.Pcmpgtb(xm, xn); break;
-          case 0b01: as_.Pcmpgtw(xm, xn); break;
-          case 0b10: as_.Pcmpgtd(xm, xn); break;
-          case 0b11: as_.Pcmpgtq(xm, xn); break;
-          default: Undefined(); return;
-        }
-        as_.Pcmpeqd(sign, sign);  // 0xFFFFFFFF per dword.
-        as_.Pxor(xm, sign);
         if (!args.q) MaskLow64(xm);
         StoreVReg(args.rd, xm);
         return;
@@ -1250,12 +1232,6 @@
         // S{MAX,MIN}P / U{MAX,MIN}P Vd.<T>, Vn.<T>, Vm.<T>: pairwise lane-wise
         // signed or unsigned max/min.  Vd = pair(Vn) || pair(Vm), where
         //   pair(X)[i] = op(X[2i], X[2i+1]).
-        // No SSE/AVX2 horizontal-pairwise max/min instruction exists (PHADDW/D
-        // is the additive analog); emulate via PSHUFB-based even/odd gather
-        // (byte/halfword lanes) or PSHUFD-based even/odd lift (dword lanes),
-        // then lane-wise PMAX/PMIN, then concatenate the Vn and Vm partial
-        // results.
-        //
         // Size 0b11 (.2D / .1D): no PMAXSQ/PMINSQ/PMAXUQ/PMINUQ before
         // AVX-512F-VL; bail to the interpreter.  size=0b11 Q=0 (.1D) is
         // ARM-reserved and the interpreter rejects it too.
@@ -1281,18 +1257,6 @@
           success_ = false;
           return;
         }
-        // Byte/halfword lanes need PSHUFB (SSSE3).  Dword lanes use only PSHUFD
-        // (SSE2).
-        const bool needs_ssse3 = (args.size == 0b00 || args.size == 0b01);
-        if (needs_ssse3 && !host_platform::kHasSSSE3) {
-          success_ = false;
-          return;
-        }
-        SimdRegister xn = AllocTempSimdReg();
-        SimdRegister xm = AllocTempSimdReg();
-        if (!success()) { return; }
-        LoadVReg(xn, args.rn);
-        LoadVReg(xm, args.rm);
         // Selector lambda: applies lane-wise PMAX/PMIN of {is_signed, is_max} ×
         // width to (dst, src) operands.
         auto pmax_pmin = [&](SimdRegister dst, SimdRegister src) {
@@ -1320,85 +1284,16 @@
               break;
           }
         };
+        if (args.size <= 1) {
+          EmitNarrowPairwise(args, pmax_pmin);
+          return;
+        }
+        SimdRegister xn = AllocTempSimdReg();
+        SimdRegister xm = AllocTempSimdReg();
+        if (!success()) { return; }
+        LoadVReg(xn, args.rn);
+        LoadVReg(xm, args.rm);
         switch (args.size) {
-          case 0b00:    // .16B (Q=1) / .8B (Q=0)
-          case 0b01: {  // .8H (Q=1) / .4H (Q=0)
-            // Build PSHUFB even-mask and odd-mask in xmm registers via two
-            // Pinsrq's from a temp GP register.  Even-mask gathers the
-            // even-indexed lanes of the source into the low 8 bytes of the
-            // mask result; odd-mask gathers the odd-indexed lanes.  Mask
-            // upper qword = 0x8080...80 so PSHUFB writes 0 into the upper
-            // half (don't-care for our pairwise result).
-            //
-            // size=00 byte: even = {0,2,4,6,8,10,12,14}; odd = {1,3,...,15}.
-            // size=01 word: even = {h0,h2,h4,h6}; odd = {h1,h3,h5,h7}.
-            //   Byte indices for the word form:
-            //     even = {0,1, 4,5, 8,9, 12,13};
-            //     odd  = {2,3, 6,7, 10,11, 14,15}.
-            SimdRegister even_mask = AllocTempSimdReg();
-            SimdRegister odd_mask = AllocTempSimdReg();
-            SimdRegister evens_n = AllocTempSimdReg();
-            SimdRegister odds_n = AllocTempSimdReg();
-            SimdRegister evens_m = AllocTempSimdReg();
-            SimdRegister odds_m = AllocTempSimdReg();
-            Register r1 = AllocTempReg();
-            if (even_mask == no_simd_register || odd_mask == no_simd_register ||
-                evens_n == no_simd_register || odds_n == no_simd_register ||
-                evens_m == no_simd_register || odds_m == no_simd_register ||
-                r1 == no_register) {
-              success_ = false; return;
-            }
-            int64_t even_lo, even_hi, odd_lo, odd_hi;
-            if (args.size == 0b00) {
-              // Byte: {0,2,4,6,8,10,12,14, 0x80*8} and {1,3,5,7,9,11,13,15, 0x80*8}.
-              even_lo = static_cast<int64_t>(0x0E0C0A0806040200LL);
-              even_hi = static_cast<int64_t>(0x8080808080808080ULL);
-              odd_lo  = static_cast<int64_t>(0x0F0D0B0907050301LL);
-              odd_hi  = static_cast<int64_t>(0x8080808080808080ULL);
-            } else {
-              // Halfword: {0,1,4,5,8,9,12,13, 0x80*8} and {2,3,6,7,10,11,14,15, 0x80*8}.
-              even_lo = static_cast<int64_t>(0x0D0C090805040100LL);
-              even_hi = static_cast<int64_t>(0x8080808080808080ULL);
-              odd_lo  = static_cast<int64_t>(0x0F0E0B0A07060302LL);
-              odd_hi  = static_cast<int64_t>(0x8080808080808080ULL);
-            }
-            as_.Movq(r1, even_lo);
-            as_.Movq(even_mask, r1);
-            as_.Movq(r1, even_hi);
-            as_.Pinsrq(even_mask, r1, int8_t{1});
-            as_.Movq(r1, odd_lo);
-            as_.Movq(odd_mask, r1);
-            as_.Movq(r1, odd_hi);
-            as_.Pinsrq(odd_mask, r1, int8_t{1});
-
-            // pair_n into low 8 bytes of xn:
-            as_.Movdqa(evens_n, xn);
-            as_.Pshufb(evens_n, even_mask);
-            as_.Movdqa(odds_n, xn);
-            as_.Pshufb(odds_n, odd_mask);
-            pmax_pmin(evens_n, odds_n);  // low 8 bytes hold pair(Vn)
-
-            // pair_m into low 8 bytes of xm:
-            as_.Movdqa(evens_m, xm);
-            as_.Pshufb(evens_m, even_mask);
-            as_.Movdqa(odds_m, xm);
-            as_.Pshufb(odds_m, odd_mask);
-            pmax_pmin(evens_m, odds_m);  // low 8 bytes hold pair(Vm)
-
-            // Concatenate the two 8-byte partials.  For Q=1 (.16B / .8H),
-            // both partials are full 8 bytes wide and PUNPCKLQDQ gives the
-            // full 16-byte result.  For Q=0 (.8B / .4H), only the low 4
-            // bytes of each partial are meaningful; PUNPCKLDQ packs those
-            // four-byte halves end-to-end and the MaskLow64 tail below
-            // zeroes the don't-care upper 64 bits.
-            if (args.q) {
-              as_.Punpcklqdq(evens_n, evens_m);
-            } else {
-              as_.Punpckldq(evens_n, evens_m);
-            }
-            as_.Movdqa(xn, evens_n);
-            break;
-          }
           case 0b10: {  // .4S (Q=1) / .2S (Q=0)
             // Dword pairwise: PSHUFD imm 0x88 picks even-indexed dwords of
             // a source into both halves of the destination ({d0,d2,d0,d2});

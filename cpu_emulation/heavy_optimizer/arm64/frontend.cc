@@ -7063,14 +7063,7 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
     return;
   }
 
-  // CMGE/CMHI/CMHS (signed >= / unsigned > / unsigned >=) — handled here as
-  // self-contained sequences because their result does not always land in vn
-  // (the accumulator the shared switch below assumes) and the unsigned forms
-  // need a sign-bias step. x86 has no unsigned vector compare, so CMHI/CMHS
-  // flip the per-lane sign bit of both operands (XOR with the width's sign
-  // mask) to map the unsigned ordering onto the signed PCMPGT*. CMGE =
-  // NOT(Vm > Vn); CMHS = NOT(biased Vm > biased Vn). The .2D (size=11) form
-  // uses PCMPGTQ and is gated on host SSE4.2.
+  // CMGE is signed >=. CMHI and CMHS compare unsigned lanes.
   if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmge ||
       args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmhi ||
       args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmhs) {
@@ -7081,27 +7074,44 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
     const bool is_unsigned =
         (args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmhi) ||
         (args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmhs);
-    // CMHI computes (Vn > Vm) with no invert; CMGE/CMHS compute (Vm > Vn)
-    // then invert into (Vn >= Vm) / (Vn >=u Vm) via XOR with all-ones.
-    const bool invert =
-        (args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmge) ||
-        (args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmhs);
     FpRegister xn = AllocTempSimdReg();
     FpRegister xm = AllocTempSimdReg();
     builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
     builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
+    const bool strict = args.opcode == Decoder::AdvSimdThreeSameOpcode::kCmhi;
+    // For CMHS, n >= m iff min(n, m) == m. For CMHI, invert m >= n.
+    // PMINUB is SSE2. PMINUW and PMINUD require SSE4.1.
+    if (is_unsigned &&
+        (args.size == 0 || (args.size < 3 && host_platform::kHasSSE4_1))) {
+      FpRegister dst = strict ? xm : xn;
+      FpRegister src = strict ? xn : xm;
+      switch (args.size) {
+        case 0:
+          GenRaw<x86_64::PminubXRegXReg>(dst.machine_reg(), src.machine_reg());
+          GenRaw<x86_64::PcmpeqbXRegXReg>(dst.machine_reg(), src.machine_reg());
+          break;
+        case 1:
+          GenRaw<x86_64::PminuwXRegXReg>(dst.machine_reg(), src.machine_reg());
+          GenRaw<x86_64::PcmpeqwXRegXReg>(dst.machine_reg(), src.machine_reg());
+          break;
+        case 2:
+          GenRaw<x86_64::PminudXRegXReg>(dst.machine_reg(), src.machine_reg());
+          GenRaw<x86_64::PcmpeqdXRegXReg>(dst.machine_reg(), src.machine_reg());
+          break;
+      }
+      if (strict) {
+        GenRaw<x86_64::PcmpeqdXRegXReg>(src.machine_reg(), src.machine_reg());
+        GenRaw<x86_64::PxorXRegXReg>(dst.machine_reg(), src.machine_reg());
+      }
+      SetVRegFull(args.rd, dst, args.q);
+      return;
+    }
+    // Otherwise use signed PCMPGT, flipping the sign bit of both operands
+    // first for unsigned comparisons. CMGE and CMHS invert m > n.
+    const bool invert = !strict;
     if (is_unsigned) {
-      // Build the per-lane sign-bit mask and XOR it into both operands.
       FpRegister sign = AllocZeroedSimdReg();
       switch (args.size) {
-        case 0b00: {
-          // 0x80 in every byte (no PSLLB on x86): broadcast from a GPR.
-          Register t = std::get<0>(
-              Gen<x86_64::MovqRegImm>(static_cast<int64_t>(0x8080808080808080ULL)));
-          GenRaw<x86_64::MovqXRegReg>(sign.machine_reg(), t);
-          GenRaw<x86_64::PunpcklqdqXRegXReg>(sign.machine_reg(), sign.machine_reg());
-          break;
-        }
         case 0b01:
           GenRaw<x86_64::PcmpeqdXRegXReg>(sign.machine_reg(), sign.machine_reg());
           GenRaw<x86_64::PsllwXRegImm>(sign.machine_reg(), int8_t{15});
@@ -8776,15 +8786,56 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
     return;
   }
 
-  // ADDP (pairwise add) vector — mirror of lite_translator.h's kAddp. Vd =
-  // pair(Vn) || pair(Vm) where pair(X)[i] = X[2i] + X[2i+1]. 8H/4S map to
-  // PHADDW/PHADDD directly (SSSE3 — ARM's concat-then-pair layout); 4H/2S use
-  // the same op then PSHUFD 0x08 to gather the two low pair-lanes into the low
-  // 64 bits; byte lanes emulate via PSRLW-8 + PADDB (even bytes hold the pair
-  // sums) then truncate each halfword's low byte and PACKUSWB; .2D (size=11
-  // Q=1) has no PHADDQ, so PSHUFD 0xEE + PADDQ + PUNPCKLQDQ. .1D (size=11 Q=0)
-  // is ARM-reserved. SetVRegFull's Q=0 merge zeroes Vd[127:64].
+  // Shift even lanes up to their odd neighbors and combine at the original
+  // width. Extract the high byte (zero-extended) or halfword (sign-extended)
+  // so PACKUSWB / PACKSSDW only compact bits, even after a wrapping ADDP.
+  auto narrow_pairwise = [&](auto combine) {
+    FpRegister xn = AllocTempSimdReg();
+    builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+    FpRegister xm = xn;
+    if (args.rn != args.rm) {
+      xm = AllocTempSimdReg();
+      builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
+    }
+    // Both D inputs fit in one vector. Identical Q inputs also need only one fold.
+    if (!args.q) {
+      GenRaw<x86_64::PunpcklqdqXRegXReg>(xn.machine_reg(), xm.machine_reg());
+    }
+    auto fold = [&](FpRegister x) {
+      FpRegister even = AllocTempSimdReg();
+      GenRaw<x86_64::MovdqaXRegXReg>(even.machine_reg(), x.machine_reg());
+      if (args.size == 0) {
+        GenRaw<x86_64::PsllwXRegImm>(even.machine_reg(), int8_t{8});
+        combine(x, even);
+        GenRaw<x86_64::PsrlwXRegImm>(x.machine_reg(), int8_t{8});
+      } else {
+        GenRaw<x86_64::PslldXRegImm>(even.machine_reg(), int8_t{16});
+        combine(x, even);
+        GenRaw<x86_64::PsradXRegImm>(x.machine_reg(), int8_t{16});
+      }
+    };
+    fold(xn);
+    if (args.q && args.rn != args.rm) {
+      fold(xm);
+    } else {
+      xm = xn;
+    }
+    if (args.size == 0) {
+      GenRaw<x86_64::PackuswbXRegXReg>(xn.machine_reg(), xm.machine_reg());
+    } else {
+      GenRaw<x86_64::PackssdwXRegXReg>(xn.machine_reg(), xm.machine_reg());
+    }
+    SetVRegFull(args.rd, xn, args.q);
+  };
+
+  // ADDP concatenates the adjacent sums of Vn and Vm.
   if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kAddp) {
+    if (args.size == 0) {
+      narrow_pairwise([&](FpRegister dst, FpRegister src) {
+        GenRaw<x86_64::PaddbXRegXReg>(dst.machine_reg(), src.machine_reg());
+      });
+      return;
+    }
     // Halfword/word forms need PHADDW/PHADDD (SSSE3); byte and .2D are SSE2.
     if ((args.size == 0b01 || args.size == 0b10) && !host_platform::kHasSSSE3) {
       UndefinedReturningVoid();
@@ -8799,28 +8850,6 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
     builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
     builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
     switch (args.size) {
-      case 0b00: {
-        FpRegister tmp_n = AllocTempSimdReg();
-        FpRegister tmp_m = AllocTempSimdReg();
-        GenRaw<x86_64::MovdqaXRegXReg>(tmp_n.machine_reg(), xn.machine_reg());
-        GenRaw<x86_64::MovdqaXRegXReg>(tmp_m.machine_reg(), xm.machine_reg());
-        GenRaw<x86_64::PsrlwXRegImm>(tmp_n.machine_reg(), int8_t{8});
-        GenRaw<x86_64::PsrlwXRegImm>(tmp_m.machine_reg(), int8_t{8});
-        GenRaw<x86_64::PaddbXRegXReg>(xn.machine_reg(), tmp_n.machine_reg());
-        GenRaw<x86_64::PaddbXRegXReg>(xm.machine_reg(), tmp_m.machine_reg());
-        GenRaw<x86_64::PsllwXRegImm>(xn.machine_reg(), int8_t{8});
-        GenRaw<x86_64::PsrlwXRegImm>(xn.machine_reg(), int8_t{8});
-        GenRaw<x86_64::PsllwXRegImm>(xm.machine_reg(), int8_t{8});
-        GenRaw<x86_64::PsrlwXRegImm>(xm.machine_reg(), int8_t{8});
-        if (args.q) {
-          GenRaw<x86_64::PackuswbXRegXReg>(xn.machine_reg(), xm.machine_reg());
-        } else {
-          GenRaw<x86_64::PackuswbXRegXReg>(xn.machine_reg(), xn.machine_reg());
-          GenRaw<x86_64::PackuswbXRegXReg>(xm.machine_reg(), xm.machine_reg());
-          GenRaw<x86_64::PunpckldqXRegXReg>(xn.machine_reg(), xm.machine_reg());
-        }
-        break;
-      }
       case 0b01:
         GenRaw<x86_64::PhaddwXRegXReg>(xn.machine_reg(), xm.machine_reg());
         if (!args.q) {
@@ -8849,12 +8878,8 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
     return;
   }
 
-  // SMAXP/SMINP/UMAXP/UMINP (pairwise signed/unsigned max/min) — mirror of
-  // lite_translator.h. Vd = pair(Vn) || pair(Vm), pair(X)[i] = op(X[2i],
-  // X[2i+1]). No horizontal-pairwise min/max exists in SSE; gather even/odd
-  // lanes (PSHUFB for byte/halfword, PSHUFD 0x88/0xDD for dword), lane-wise
-  // PMAX/PMIN, then concatenate the Vn and Vm partials. size=11 (.2D) needs
-  // 64-bit packed min/max (AVX-512) — bail to lite/interpreter.
+  // SMAXP/SMINP/UMAXP/UMINP: byte/halfword pairs use the same fold as
+  // byte ADDP. Dword pairs use PSHUFD to gather even and odd lanes.
   if (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSmaxp ||
       args.opcode == Decoder::AdvSimdThreeSameOpcode::kSminp ||
       args.opcode == Decoder::AdvSimdThreeSameOpcode::kUmaxp ||
@@ -8870,8 +8895,7 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
         (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSmaxp ||
          args.opcode == Decoder::AdvSimdThreeSameOpcode::kSminp);
     // Feature gate mirrors lite: PMAXSB/PMINSB/PMAXSD/PMINSD/PMAXUW/PMINUW/
-    // PMAXUD/PMINUD -> SSE4.1; PMAXSW/PMINSW/PMAXUB/PMINUB -> SSE2. Byte and
-    // halfword even/odd gathers need PSHUFB (SSSE3).
+    // PMAXUD/PMINUD -> SSE4.1; PMAXSW/PMINSW/PMAXUB/PMINUB -> SSE2.
     const bool needs_sse4_1 =
         (is_signed && args.size == 0b00) ||
         (is_signed && args.size == 0b10) ||
@@ -8881,15 +8905,6 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
       UndefinedReturningVoid();
       return;
     }
-    const bool needs_ssse3 = (args.size == 0b00 || args.size == 0b01);
-    if (needs_ssse3 && !host_platform::kHasSSSE3) {
-      UndefinedReturningVoid();
-      return;
-    }
-    FpRegister xn = AllocTempSimdReg();
-    FpRegister xm = AllocTempSimdReg();
-    builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
-    builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
     auto pmax_pmin = [&](FpRegister dst, FpRegister src) {
       switch (args.size) {
         case 0b00:
@@ -8933,58 +8948,14 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
           break;
       }
     };
-    if (args.size == 0b00 || args.size == 0b01) {
-      // Byte/halfword: build PSHUFB even/odd gather masks from immediates
-      // (upper qword 0x80 => PSHUFB writes zero there), gather each operand's
-      // even and odd lanes into the low 8 bytes, PMAX/PMIN them to form the
-      // 8-byte partial pair(Vn) / pair(Vm), then concatenate.
-      FpRegister even_mask = AllocTempSimdReg();
-      FpRegister odd_mask = AllocTempSimdReg();
-      FpRegister evens_n = AllocTempSimdReg();
-      FpRegister odds_n = AllocTempSimdReg();
-      FpRegister evens_m = AllocTempSimdReg();
-      FpRegister odds_m = AllocTempSimdReg();
-      int64_t even_lo, even_hi, odd_lo, odd_hi;
-      if (args.size == 0b00) {
-        even_lo = static_cast<int64_t>(0x0E0C0A0806040200LL);
-        even_hi = static_cast<int64_t>(0x8080808080808080ULL);
-        odd_lo = static_cast<int64_t>(0x0F0D0B0907050301LL);
-        odd_hi = static_cast<int64_t>(0x8080808080808080ULL);
-      } else {
-        even_lo = static_cast<int64_t>(0x0D0C090805040100LL);
-        even_hi = static_cast<int64_t>(0x8080808080808080ULL);
-        odd_lo = static_cast<int64_t>(0x0F0E0B0A07060302LL);
-        odd_hi = static_cast<int64_t>(0x8080808080808080ULL);
-      }
-      Register elo = std::get<0>(Gen<x86_64::MovqRegImm>(even_lo));
-      GenRaw<x86_64::MovqXRegReg>(even_mask.machine_reg(), elo);
-      Register ehi = std::get<0>(Gen<x86_64::MovqRegImm>(even_hi));
-      GenRaw<x86_64::PinsrqXRegRegImm>(even_mask.machine_reg(), ehi, int8_t{1});
-      Register olo = std::get<0>(Gen<x86_64::MovqRegImm>(odd_lo));
-      GenRaw<x86_64::MovqXRegReg>(odd_mask.machine_reg(), olo);
-      Register ohi = std::get<0>(Gen<x86_64::MovqRegImm>(odd_hi));
-      GenRaw<x86_64::PinsrqXRegRegImm>(odd_mask.machine_reg(), ohi, int8_t{1});
-
-      GenRaw<x86_64::MovdqaXRegXReg>(evens_n.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::PshufbXRegXReg>(evens_n.machine_reg(), even_mask.machine_reg());
-      GenRaw<x86_64::MovdqaXRegXReg>(odds_n.machine_reg(), xn.machine_reg());
-      GenRaw<x86_64::PshufbXRegXReg>(odds_n.machine_reg(), odd_mask.machine_reg());
-      pmax_pmin(evens_n, odds_n);  // low 8 bytes hold pair(Vn)
-
-      GenRaw<x86_64::MovdqaXRegXReg>(evens_m.machine_reg(), xm.machine_reg());
-      GenRaw<x86_64::PshufbXRegXReg>(evens_m.machine_reg(), even_mask.machine_reg());
-      GenRaw<x86_64::MovdqaXRegXReg>(odds_m.machine_reg(), xm.machine_reg());
-      GenRaw<x86_64::PshufbXRegXReg>(odds_m.machine_reg(), odd_mask.machine_reg());
-      pmax_pmin(evens_m, odds_m);  // low 8 bytes hold pair(Vm)
-
-      if (args.q) {
-        GenRaw<x86_64::PunpcklqdqXRegXReg>(evens_n.machine_reg(), evens_m.machine_reg());
-      } else {
-        GenRaw<x86_64::PunpckldqXRegXReg>(evens_n.machine_reg(), evens_m.machine_reg());
-      }
-      SetVRegFull(args.rd, evens_n, args.q);
+    if (args.size <= 1) {
+      narrow_pairwise(pmax_pmin);
       return;
     }
+    FpRegister xn = AllocTempSimdReg();
+    FpRegister xm = AllocTempSimdReg();
+    builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
+    builder_.GenGetSimd<16>(xm.machine_reg(), vm_off);
     // size == 0b10 (.4S / .2S): dword pairwise via PSHUFD even/odd lift.
     // 0x88 => {d0,d2,d0,d2}; 0xDD => {d1,d3,d1,d3}; PMAX/PMIN yields pair(X)
     // replicated in both halves. Q=1 concatenates the low qwords; Q=0 packs
