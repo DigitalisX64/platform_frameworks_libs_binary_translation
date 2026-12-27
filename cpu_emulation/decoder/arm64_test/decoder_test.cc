@@ -281,6 +281,7 @@ class Recorder {
   void DataProc3Src(const Decoder::DataProc3SrcArgs&) { name = "DataProc3Src"; }
   void Nop() { name = "Nop"; }
   void DataMemoryBarrier() { name = "DataMemoryBarrier"; }
+  void Isb() { name = "Isb"; }
   void IcIvau(uint8_t) { name = "IcIvau"; }
   void MteDataProc(const Decoder::MteDataProcArgs&) { name = "MteDataProc"; }
   void MteLoadStore(const Decoder::MteLoadStoreArgs&) { name = "MteLoadStore"; }
@@ -323,6 +324,18 @@ Recorder Decode(uint32_t enc) {
   Dec dec(&rec);
   dec.Decode(reinterpret_cast<const uint16_t*>(&enc));
   return rec;
+}
+
+TEST(Arm64DecoderTest, InstructionSynchronizationBarrier) {
+  for (uint32_t imm = 0; imm < 16; ++imm) {
+    EXPECT_STREQ(Decode(0xd50330df | (imm << 8)).name, "Isb") << imm;
+  }
+  EXPECT_STREQ(Decode(0xd5033fbf).name, "DataMemoryBarrier");  // dmb sy
+  EXPECT_STREQ(Decode(0xd5033f9f).name, "DataMemoryBarrier");  // dsb sy
+  EXPECT_STREQ(Decode(0xd503305f).name, "Nop");                // clrex #0
+  EXPECT_STREQ(Decode(0xd50330ff).name, "Nop");                // sb
+  EXPECT_STRNE(Decode(0xd5023fdf).name, "Isb");                // different op1
+  EXPECT_STRNE(Decode(0xd5033fde).name, "Isb");                // different Rt
 }
 
 // ============================================================================

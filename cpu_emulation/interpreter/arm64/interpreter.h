@@ -3359,6 +3359,8 @@ class Interpreter {
   // so a seq-cst thread fence (MFENCE on x86) is required to honor a guest full
   // barrier; otherwise sequentially consistent guest code races.
   void DataMemoryBarrier() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+  // The interpreter already fetches each instruction as it executes it.
+  void Isb() {}
 
   // IC IVAU, Xt — Instruction Cache Invalidate by VA. ARM64 user-space JITs
   // (e.g. PCRE2/sljit) issue this after writing new code at a (possibly reused)

@@ -189,6 +189,8 @@ class HeavyOptimizerFrontend {
   // DMB/DSB full barrier: lowers to MFENCE (x86 TSO lacks StoreLoad ordering).
   // The store-only/load-only barrier variants are NOPed in the decoder.
   void DataMemoryBarrier();
+  // Finalize emits the dispatch to the instruction after ISB.
+  void Isb() { ends_with_isb_ = true; }
 
   //
   // Immediate-form data processing.
@@ -1145,6 +1147,7 @@ class HeavyOptimizerFrontend {
   x86_64::MachineIRBuilder builder_;
   MachineReg flag_register_;
   bool is_uncond_branch_;
+  bool ends_with_isb_ = false;
   // Set when ResolveJumps links a backward branch into an in-region loop
   // (a real hot loop captured in this region). Used by the runtime to decide
   // whether a small region — or a region that later bailed — is still worth

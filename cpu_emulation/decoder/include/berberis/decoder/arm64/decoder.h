@@ -2427,15 +2427,16 @@ class Decoder {
         // store-only (CRm type 0b10, *ST) and load-only (0b01, *LD) variants
         // need only orderings x86 already gives, so they stay NOPs.
         //
-        // ISB needs no DATA fence (guest code patching is handled via IC IVAU /
-        // the translator's own cache invalidation, not guest ISB). CLREX clears
-        // the LL/SC monitor, which we model as cmpxchg, and SB/TSB are
-        // speculation/trace barriers — all remain NOPs.
+        // IC IVAU drops stale translations, but another thread may still be
+        // running one. ISB must fetch the next instruction again on that thread.
+        // CLREX (we model LL/SC as cmpxchg), SB and TSB remain NOPs.
         const bool is_dmb = (op2 == 0b101);
         const bool is_dsb = (op2 == 0b100);
         const uint8_t barrier_type = crm & 0b11;  // 11=full, 00=reserved(full), 10=ST, 01=LD
         if ((is_dmb || is_dsb) && (barrier_type == 0b11 || barrier_type == 0b00)) {
           insn_consumer_->DataMemoryBarrier();
+        } else if (op1 == 0b011 && op2 == 0b110 && rt == 31) {
+          insn_consumer_->Isb();
         } else {
           insn_consumer_->Nop();
         }

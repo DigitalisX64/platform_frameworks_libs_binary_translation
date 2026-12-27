@@ -26,7 +26,7 @@
 //   StorePair, ApplyOffsetExtend, LoadReg, StoreReg, Svc(decl), Brk, Mrs,
 //   Msr, LogicalShiftedReg, AddSubShiftedReg, AddSubExtendedReg,
 //   ConditionalSelect, DataProc2Src, DataProc3Src, Nop, DataMemoryBarrier,
-//   IcIvau, Undefined, MteDataProc, MteLoadStore
+//   Isb, IcIvau, Undefined, MteDataProc, MteLoadStore
 
   Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit,
                      Register src, uint32_t imm) {
@@ -1383,6 +1383,8 @@
   // barrier must lower to MFENCE (the store-only/load-only variants are NOPed
   // upstream in the decoder).
   void DataMemoryBarrier() { as_.Mfence(); }
+  // Dispatch through the translation cache even on straight-line fall-through.
+  void Isb() { Branch(4); }
 
   // IC IVAU, Xt — invalidate the translation cache for self-modified code. The
   // address is only known at run time, so end the region here and let the

@@ -19,16 +19,20 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <tuple>
 
 #include "berberis/guest_os_primitives/guest_thread.h"
+#include "berberis/guest_os_primitives/guest_thread_manager.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/runtime/execute_guest.h"
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/test_utils/scoped_guest_exec_region.h"
@@ -50,6 +54,114 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
 namespace {
 
 class Arm64RuntimeTranslator : public TranslationTest {};
+
+// A branch around ISB must not let the optimizer link its fall-through back
+// into the same region. Stop at the dispatch and inspect the state there.
+TEST_F(Arm64RuntimeTranslator, IsbEndsRegionEvenAtForwardTarget) {
+  // Pad to the runtime's default 20-instruction gear-up threshold.
+  uint32_t code[22];
+  std::fill_n(code, 17, 0xd503201fu);
+  code[17] = 0xf100041f;  // cmp x0, #1
+  code[18] = 0x54000041;  // b.ne next
+  code[19] = 0xd5033fdf;  // isb
+  code[20] = 0xd2800004;  // next: mov x4, #0
+  code[21] = 0xd65f03c0;  // ret
+  const GuestAddr pc = ToGuestAddr(code);
+  const GuestAddr next = ToGuestAddr(&code[20]);
+  ScopedGuestExecRegion exec(pc, sizeof(code));
+  for (bool heavy : {false, true}) {
+    SCOPED_TRACE(heavy);
+    auto [ok, piece, size, kind] = heavy ? HeavyOptimizeAndInstallRegion(pc)
+                                         : TryLiteTranslateAndInstallRegion(pc);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(size, next - pc);
+    ThreadState state{};
+    state.cpu.insn_addr = pc;
+    state.cpu.x[0] = 1;
+    state.cpu.x[4] = 7;
+    state.cpu.x[30] = next;
+    TestingRunGeneratedCode(&state, AsHostCode(piece.code), next);
+    EXPECT_EQ(state.cpu.insn_addr, next);
+    EXPECT_EQ(state.cpu.x[4], 7u);
+    EXPECT_NE(state.cpu.flags & CPUState::kFlagZero, 0);
+  }
+}
+
+// Keep the host entry that a reader has already fetched when the writer
+// changes the code. Re-entering at the guest PC would look up a new entry,
+// missing the bug whenever the writer finishes before the reader starts.
+TEST_F(Arm64RuntimeTranslator, IsbSeesCodePublishedByAnotherThread) {
+  // Pad the region before LDAR to reach the heavy tier's minimum size.
+  alignas(128) static uint32_t reader[33];
+  std::fill_n(reader, 16, 0xd503201fu);
+  reader[16] = 0x88dffc03;  // ldar w3, [x0]
+  reader[17] = 0x7100047f;  // cmp w3, #1
+  reader[18] = 0x540001c1;  // b.ne done
+  reader[19] = 0xd5033fdf;  // isb
+  reader[21] = 0x1400000b;  // b done (reader[32], outside the invalidated line)
+  alignas(64) static const uint32_t writer[] = {
+      0xb9000041,  // str w1, [x2]
+      0xd50b7b22,  // dc cvau, x2
+      0xd5033b9f,  // dsb ish
+      0xd50b7522,  // ic ivau, x2
+      0xd5033b9f,  // dsb ish
+      0x889ffc03,  // stlr w3, [x0]
+      0x14000001,  // b .+4
+      0xd503201f,  // stop
+  };
+  const GuestAddr pc = ToGuestAddr(reader);
+  const GuestAddr target = ToGuestAddr(&reader[20]);
+  const GuestAddr done = ToGuestAddr(&reader[32]);
+  const GuestAddr published = ToGuestAddr(&writer[7]);
+  ScopedGuestExecRegion read_region(pc, sizeof(reader));
+  ScopedGuestExecRegion write_region(ToGuestAddr(writer), sizeof(writer));
+  auto* cache = TranslationCache::GetInstance();
+  auto* state = GetCurrentGuestThread()->state();
+  for (bool heavy : {false, true}) {
+    SCOPED_TRACE(heavy);
+    reader[20] = 0x52800004;
+    cache->InvalidateGuestRange(pc, done + 4);
+    auto [ok, piece, size, kind] = heavy ? HeavyOptimizeAndInstallRegion(pc)
+                                         : TryLiteTranslateAndInstallRegion(pc);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(size, target - pc);
+    ASSERT_TRUE(cache->SetStop(done));
+    ASSERT_TRUE(cache->SetStop(published));
+    // The writer must invalidate an existing translation of the target.
+    state->cpu.insn_addr = target;
+    state->cpu.x[4] = 42;
+    ExecuteGuest(state);
+    EXPECT_EQ(state->cpu.x[4], 0u);
+    EXPECT_NE(cache->GetHostCodePtr(target)->load(), kEntryNotTranslated);
+    EXPECT_NE(cache->GetHostCodePtr(target)->load(), kEntryInterpret);
+    for (uint32_t i = 1; i <= 16; ++i) {
+      uint32_t ready = 0;
+      std::thread publisher([&] {
+        auto* other = GetCurrentGuestThread()->state();
+        other->cpu.insn_addr = ToGuestAddr(writer);
+        other->cpu.x[0] = ToGuestAddr(&ready);
+        other->cpu.x[1] = 0x52800004 | (i << 5);  // mov w4, #i
+        other->cpu.x[2] = target;
+        other->cpu.x[3] = 1;
+        ExecuteGuest(other);
+      });
+      auto run = [&] {
+        state->cpu.insn_addr = pc;
+        state->cpu.x[0] = ToGuestAddr(&ready);
+        berberis_RunGeneratedCode(state, AsHostCode(piece.code));
+        ExecuteGuest(state);
+      };
+      run();
+      publisher.join();
+      // If the first LDAR preceded publication, retry the same entry once.
+      if (state->cpu.x[3] == 0) run();
+      EXPECT_EQ(state->cpu.x[3], 1u);
+      EXPECT_EQ(state->cpu.x[4], i);
+    }
+    cache->TestingClearStop(published);
+    cache->TestingClearStop(done);
+  }
+}
 
 // A region the lite translator fully handles installs a kLiteTranslated entry.
 TEST_F(Arm64RuntimeTranslator, LiteTranslateSupportedRegion) {
