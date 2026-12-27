@@ -355,6 +355,7 @@ class SemanticsPlayer {
 
   // DMB/DSB full barrier (SY/ISH/...): a StoreLoad fence the host must honor.
   void DataMemoryBarrier() { listener_->DataMemoryBarrier(); }
+  void Isb() { listener_->Isb(); }
 
   // IC IVAU, Xt — invalidate the translation cache for the modified code line.
   void IcIvau(uint8_t rt) { listener_->IcIvau(rt); }

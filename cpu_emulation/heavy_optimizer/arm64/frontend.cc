@@ -2676,6 +2676,11 @@ void HeavyOptimizerFrontend::Undefined(BailReason reason) {
 }
 
 bool HeavyOptimizerFrontend::IsRegionEndReached() const {
+  // Even if another branch targets the next instruction, ResolveJumps must
+  // not turn the dispatch after ISB into a branch within the old translation.
+  if (ends_with_isb_) {
+    return true;
+  }
   if (!is_uncond_branch_) {
     return false;
   }

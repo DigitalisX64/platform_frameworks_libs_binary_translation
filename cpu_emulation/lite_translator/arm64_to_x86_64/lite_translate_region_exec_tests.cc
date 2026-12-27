@@ -8207,22 +8207,24 @@ TEST_F(Arm64LiteTranslateRegionTest, LdaxpStlxpRoundTripX) {
   EXPECT_EQ(pair_mem.hi, 0x9ABCDEF09ABCDEF0ULL);
 }
 
-// Barrier instructions in the middle of a JIT region must compile through
-// without breaking up the region or corrupting register values.  Catches a
-// future Nop-handler regression that drops to interpreter (success_ = false)
-// for any of DMB/DSB/ISB/WFE/YIELD.
-TEST_F(Arm64LiteTranslateRegionTest, BarriersDoNotBreakRegion) {
+TEST_F(Arm64LiteTranslateRegionTest, DataBarriersAndHintsDoNotBreakRegion) {
   static const uint32_t code[] = {
       MovzX(0, 7),         // X0 = 7
-      kDmbIsh,             // dmb ish — Nop in JIT
-      kDsbIsh,             // dsb ish — Nop
-      kIsb,                // isb     — Nop
+      kDmbIsh,
+      kDsbIsh,
       kWfe,                // wfe     — Nop (HINT)
       kYield,              // yield   — Nop (HINT)
       AddImmX(0, 0, 5),    // X0 += 5 → 12
   };
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   EXPECT_EQ(state_.cpu.x[0], 12ULL);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, IsbEndsRegionWithRegistersAndFlagsIntact) {
+  static const uint32_t code[] = {MovzX(0, 7), CmpImmX(0, 7), kIsb, AddImmX(0, 0, 5)};
+  ASSERT_TRUE(Run(code, ToGuestAddr(&code[3])));
+  EXPECT_EQ(state_.cpu.x[0], 7u);
+  EXPECT_NE(state_.cpu.flags & CPUState::kFlagZero, 0);
 }
 
 // FCVT*S/U scalar saturation diagnostic tests.
