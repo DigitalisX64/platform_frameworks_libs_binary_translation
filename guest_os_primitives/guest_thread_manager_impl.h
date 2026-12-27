@@ -25,6 +25,11 @@ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached);
 void DetachCurrentThread();
 void InsertCurrentThread(GuestThread* thread, bool register_dtor);
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+void BeforeGuestFork();
+void AfterGuestFork(bool in_child);
+#endif
+
 }  // namespace berberis
 
 #endif  // BERBERIS_GUEST_OS_PRIMITIVES_GUEST_THREAD_MANAGER_IMPL_H_

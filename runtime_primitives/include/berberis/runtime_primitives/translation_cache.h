@@ -181,6 +181,9 @@ class TranslationCache {
     return address_map_.GetPointer(pc);
   }
 
+  void LockForFork() { mutex_.lock(); }
+  void UnlockAfterFork(bool in_child);
+
   void PreZygoteForkUnsafe() {
     // Zygote's fork doesn't allow unrecognized open file descriptors, so we close them.
     address_map_.CloseDefaultMemfdUnsafe();

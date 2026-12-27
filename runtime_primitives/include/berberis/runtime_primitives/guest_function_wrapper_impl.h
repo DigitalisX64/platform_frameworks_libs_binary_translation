@@ -18,6 +18,7 @@
 #define BERBERIS_RUNTIME_PRIMITIVES_GUEST_FUNCTION_WRAPPER_IMPL_H_
 
 #include <cstddef>
+#include <mutex>
 
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/runtime_primitives/host_code.h"
@@ -53,6 +54,9 @@ struct NamedGuestFunctionWrapper {
 GuestAddr SlowFindGuestAddrByWrapperAddr(void* wrapper_addr);
 
 void InitGuestFunctionWrapper(IsAddressGuestExecutableFunc func);
+
+// WrapperCache::Insert takes the code pool lock while holding this one.
+std::mutex& GuestFunctionWrapperMutexForFork();
 
 }  // namespace berberis
 

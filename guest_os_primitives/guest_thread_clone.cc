@@ -172,7 +172,16 @@ pid_t CloneGuestThread(GuestThread* thread,
     // The child gets a copy of guest thread object.
     // ATTENTION: Do not set new tls for the host - tls might be incompatible.
     // TODO(b/280551726): Consider forcing new host tls to 0.
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    // A vfork parent cannot release locks until the child exits or execs.
+    // Holding them that long could block other threads the child depends on.
+    const bool snapshot = !(flags & CLONE_VFORK);
+    if (snapshot) BeforeGuestFork();
+#endif
     long pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    if (snapshot) AfterGuestFork(pid == 0);
+#endif
     if (pid == 0) {
       // Child, reset thread table.
       ResetCurrentGuestThreadAfterFork(thread);
