@@ -317,6 +317,23 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
   return invalidated_executable;
 }
 
+void TranslationCache::UnlockAfterFork(bool in_child) {
+  if (in_child) {
+    // Translating, wrapping and invalidated entries all need a completion
+    // from a thread that no longer exists. Keep finished translations.
+    translating_.clear();
+    for (auto it = guest_entries_.begin(); it != guest_entries_.end();) {
+      if (it->second.kind == GuestCodeEntry::Kind::kUnderProcessing) {
+        it->second.host_code->store(kEntryNotTranslated);
+        it = guest_entries_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  mutex_.unlock();
+}
+
 void TranslationCache::TriggerGearShift(GuestAddr target, size_t range) {
   std::lock_guard<std::mutex> lock(mutex_);
   GuestAddr start = (target > range) ? target - range : kNullGuestAddr;

@@ -24,6 +24,7 @@
 #include <sched.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -32,6 +33,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "berberis/base/gettid.h"
@@ -42,6 +45,8 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/runtime/berberis.h"
+#include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
+#include "berberis/runtime_primitives/translation_cache.h"
 
 #include "guest_thread_map.h"
 
@@ -269,6 +274,59 @@ TEST(GuestThreadCloneGlibcTest, CloneMultipleThreadsConcurrentlyWithHostGlibcCal
                    },
                    nullptr));
   ASSERT_EQ(0, pthread_join(worker, nullptr));
+}
+
+// Exercise both the raw syscall path and the sequence used by the libc proxy.
+// A child must not wait for an absent thread to finish a wrapper or translation.
+void CheckForkSnapshot(bool libc) {
+  InitBerberis();
+  auto* parent = GetCurrentGuestThread();
+  auto* cache = TranslationCache::GetInstance();
+  static uint32_t code[2];
+  const GuestAddr pc = ToGuestAddr(code);
+  auto* pending = cache->AddAndLockForTranslation(pc, 0);
+  ASSERT_NE(pending, nullptr);
+  auto* wrapping = cache->AddAndLockForWrapping(pc + 4);
+  ASSERT_NE(wrapping, nullptr);
+
+  std::atomic<bool> locked{false};
+  std::thread worker([&] {
+    std::lock_guard<std::mutex> lock(GuestFunctionWrapperMutexForFork());
+    locked = true;
+    usleep(20000);
+  });
+  while (!locked) std::this_thread::yield();
+  const pid_t pid = libc ? fork() : CloneGuestThread(parent, SIGCHLD, 0, 0, 0, 0);
+  if (pid == 0) {
+    alarm(5);
+    if (libc) ResetCurrentGuestThreadAfterFork(parent);
+    if (!GuestFunctionWrapperMutexForFork().try_lock()) _exit(1);
+    GuestFunctionWrapperMutexForFork().unlock();
+    if (GetCurrentGuestThread() != parent) _exit(2);
+    if (!cache->AddAndLockForTranslation(pc, 0)) _exit(3);
+    if (!cache->AddAndLockForWrapping(pc + 4)) _exit(4);
+    _exit(0);
+  }
+  worker.join();
+  // The parent's in-flight entries must remain owned by the original callers.
+  EXPECT_EQ(cache->LookupGuestCodeEntryUnsafeForTesting(pc), pending);
+  EXPECT_EQ(cache->LookupGuestCodeEntryUnsafeForTesting(pc + 4), wrapping);
+  cache->InvalidateGuestRange(pc, pc + 8);
+  cache->SetTranslatedAndUnlock(pc, pending, 4, GuestCodeEntry::Kind::kLiteTranslated, {});
+  cache->SetWrappedAndUnlock(pc + 4, wrapping, false, {});
+  ASSERT_GT(pid, 0);
+  int status;
+  ASSERT_EQ(TEMP_FAILURE_RETRY(waitpid(pid, &status, 0)), pid);
+  ASSERT_TRUE(WIFEXITED(status)) << status;
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST(GuestThreadCloneGlibcTest, GuestForkSnapshot) {
+  CheckForkSnapshot(false);
+}
+
+TEST(GuestThreadCloneGlibcTest, LibcForkSnapshot) {
+  CheckForkSnapshot(true);
 }
 
 TEST(GuestThreadCloneGlibcTest, CloneVmWithoutStackOrVforkReturnsEinval) {

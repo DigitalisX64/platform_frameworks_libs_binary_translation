@@ -60,6 +60,8 @@ class WrapperCache {
     return g_wrapper_cache;
   }
 
+  std::mutex& MutexForFork() { return mutex_; }
+
   HostCode Find(GuestAddr pc, const char* signature, HostCode guest_runner) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = map_.find(std::make_tuple(pc, signature, guest_runner));
@@ -107,6 +109,10 @@ class WrapperCache {
 IsAddressGuestExecutableFunc g_is_address_guest_executable_func = nullptr;
 
 }  // namespace
+
+std::mutex& GuestFunctionWrapperMutexForFork() {
+  return WrapperCache::GetInstance()->MutexForFork();
+}
 
 void InitGuestFunctionWrapper(IsAddressGuestExecutableFunc func) {
   g_is_address_guest_executable_func = func;

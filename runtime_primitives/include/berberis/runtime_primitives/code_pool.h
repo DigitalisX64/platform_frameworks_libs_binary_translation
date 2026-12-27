@@ -54,6 +54,8 @@ class CodePool {
         owner_pid_{getpid()} {};
         // endregion
 
+  std::mutex& MutexForFork() { return mutex_; }
+
   // Not copyable or movable
   CodePool(const CodePool&) = delete;
   CodePool& operator=(const CodePool&) = delete;

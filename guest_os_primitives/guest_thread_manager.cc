@@ -22,11 +22,15 @@
 #include <cstddef>      // size_t
 
 #include "berberis/base/checks.h"
+#include "berberis/base/host_signal.h"
+#include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 #include "berberis/instrument/guest_thread.h"
 #include "berberis/runtime_primitives/code_pool.h"  // ResetAllExecRegions
+#include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
+#include "berberis/runtime_primitives/translation_cache.h"
 #include "guest_thread_manager_impl.h"
 #include "guest_thread_map.h"
 #include "scoped_signal_blocker.h"
@@ -69,10 +73,55 @@ GuestThreadExitListenerFn RegisterGuestThreadExitListener(GuestThreadExitListene
   return old_listener;
 }
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// Guard the saved mask with the same locks as the snapshot. Concurrent
+// callers may share host TLS, but only one can be between these hooks.
+static HostSigset g_pre_fork_mask;
+
+void BeforeGuestFork() {
+  ScopedErrno scoped_errno;
+  HostSigset all, saved{};
+  HostSigfillset(&all);
+  RTSigprocmaskSyscallOrDie(SIG_BLOCK, &all, &saved);
+  TranslationCache::GetInstance()->LockForFork();
+  // WrapperCache::Insert installs code under its own lock. On glibc the
+  // wrapper pool aliases the default pool, so lock it only once.
+  GuestFunctionWrapperMutexForFork().lock();
+  GetDefaultCodePoolInstance()->MutexForFork().lock();
+  GetColdCodePoolInstance()->MutexForFork().lock();
+#if defined(__BIONIC__)
+  GetFunctionWrapperCodePoolInstance()->MutexForFork().lock();
+#endif
+  // A signal handler can look up its thread while another lock is held.
+  GuestThreadMap::GetInstance()->MutexForFork().lock();
+  g_pre_fork_mask = saved;
+}
+
+void AfterGuestFork(bool in_child) {
+  ScopedErrno scoped_errno;
+  HostSigset saved = g_pre_fork_mask;
+  GuestThreadMap::GetInstance()->MutexForFork().unlock();
+#if defined(__BIONIC__)
+  GetFunctionWrapperCodePoolInstance()->MutexForFork().unlock();
+#endif
+  GetColdCodePoolInstance()->MutexForFork().unlock();
+  GetDefaultCodePoolInstance()->MutexForFork().unlock();
+  GuestFunctionWrapperMutexForFork().unlock();
+  TranslationCache::GetInstance()->UnlockAfterFork(in_child);
+  RTSigprocmaskSyscallOrDie(SIG_SETMASK, &saved, nullptr);
+}
+#endif
+
 // Not thread safe, not async signals safe!
 void InitGuestThreadManager() {
   // Here we don't need pthread_once, which is not reentrant due to spinlocks.
   CHECK_EQ(0, pthread_key_create(&g_guest_thread_key, GuestThreadDtor));
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // The libc proxy calls host fork() directly, bypassing CloneGuestThread.
+  CHECK_EQ(0, pthread_atfork(BeforeGuestFork,
+                            [] { AfterGuestFork(false); },
+                            [] { AfterGuestFork(true); }));
+#endif
 }
 
 GuestThread* GetCurrentGuestThread() {
