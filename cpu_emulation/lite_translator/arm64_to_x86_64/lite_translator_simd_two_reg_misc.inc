@@ -1311,259 +1311,75 @@
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
         return;
       }
-      // Vector FRINTN / FRINTM / FRINTP / FRINTZ / FRINTX / FRINTI
-      // (FP32 .2S/.4S, FP64 .2D).
-      //   FRINTN  -> ROUNDPS/PD imm=0 (round to nearest even).
-      //   FRINTM  -> ROUNDPS/PD imm=1 (toward -inf, floor).
-      //   FRINTP  -> ROUNDPS/PD imm=2 (toward +inf, ceil).
-      //   FRINTZ  -> ROUNDPS/PD imm=3 (toward zero, trunc).
-      //   FRINTX/FRINTI -> ROUNDPS/PD imm=4 (use MXCSR; default RNE matches ARM).
-      // SSE4.1 ROUNDPS/PD natively accepts the imm; one instruction per vector.
-      // The FP16 form (args.is_fp16) bails to the interpreter.
+      // Only FRINTX reports inexact. FRINTI also uses MXCSR.RC.
+      case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintxV:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV: {
+        using Op = Decoder::AdvSimdTwoRegMiscOpcode;
+        const bool ties_away = args.opcode == Op::kFrintaV;
         int8_t round_imm;
         switch (args.opcode) {
-          case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV: round_imm = 0x00; break;
-          case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV: round_imm = 0x01; break;
-          case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV: round_imm = 0x02; break;
-          case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV: round_imm = 0x03; break;
-          // FRINTX / FRINTI follow the current FPCR rounding mode; we treat
-          // MXCSR (default RNE) as the canonical mode.  imm=0x04 sets the
-          // ROUND* "use MXCSR" bit.
-          default: round_imm = 0x04; break;
+          case Op::kFrintnV: round_imm = 0x08; break;
+          case Op::kFrintmV: round_imm = 0x09; break;
+          case Op::kFrintpV: round_imm = 0x0A; break;
+          case Op::kFrintzV: round_imm = 0x0B; break;
+          case Op::kFrintxV: round_imm = 0x04; break;
+          default: round_imm = 0x0C; break;  // FRINTI (unused for FRINTA)
         }
         if (args.is_fp16) {
-          // .4H (Q=0) and .8H (Q=1) — F16C round-trip with ROUNDPS imm.
-          // Per standing rule: F16C round-trip is exact for
-          // FP16 unary FRINT*. Pattern identical to FSQRT FP16 but with
-          // ROUNDPS instead of SQRTPS.
           if (!host_platform::kHasF16C) { success_ = false; return; }
-          SimdRegister xlo = AllocTempSimdReg();
-          if (!success()) { return; }
-          if (!args.q) {
-            as_.Movq(xlo, {.base = Assembler::rbp, .disp = vn_off});
-            as_.Vcvtph2ps(xlo, xlo);
-            as_.Roundps(xlo, xlo, round_imm);
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
-            // Vcvtps2ph already zeroes the upper 64 bits of xlo.
-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
-          } else {
-            SimdRegister xhi = AllocTempSimdReg();
-            if (!success()) { return; }
-            as_.Movdqu(xhi, {.base = Assembler::rbp, .disp = vn_off});
-            as_.Movdqa(xlo, xhi);
-            as_.Vcvtph2ps(xlo, xlo);
-            as_.Psrldq(xhi, int8_t{8});
-            as_.Vcvtph2ps(xhi, xhi);
-            as_.Roundps(xlo, xlo, round_imm);
-            as_.Roundps(xhi, xhi, round_imm);
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
-            as_.Vcvtps2ph(xhi, xhi, int8_t{0});
-            as_.Pslldq(xhi, int8_t{8});
-            as_.Por(xlo, xhi);
-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
+          SimdRegister lo = AllocTempSimdReg();
+          SimdRegister hi = args.q ? AllocTempSimdReg() : no_simd_register;
+          if (!success()) return;
+          LoadVReg(lo, args.rn);
+          if (args.q) {
+            as_.Movdqa(hi, lo);
+            as_.Psrldq(hi, int8_t{8});
+            as_.Vcvtph2ps(hi, hi);
           }
+          as_.Vcvtph2ps(lo, lo);
+          if (ties_away) {
+            EmitFrinta(lo, /*is_double=*/false, hi);
+            if (!success()) return;
+          } else {
+            as_.Roundps(lo, lo, round_imm);
+            if (args.q) as_.Roundps(hi, hi, round_imm);
+          }
+          as_.Vcvtps2ph(lo, lo, int8_t{0});
+          if (args.q) {
+            as_.Vcvtps2ph(hi, hi, int8_t{0});
+            as_.Pslldq(hi, int8_t{8});
+            as_.Por(lo, hi);
+          }
+          StoreVReg(args.rd, lo);
           return;
         }
-        // args.size for the FP variant of two-reg misc carries
-        // (bit23=a, bit22=sz).  For the FRINTN/M/P/Z/X/I family the
-        // decoder dispatches both bit23 values (decoder.h lines
-        // 4397-4414): FRINTN/M/X come from bit23=0 (args.size 0b00/0b01),
-        // FRINTP/Z/I from bit23=1 (args.size 0b10/0b11).  All four
-        // values are valid here; only bit22 (the low bit) selects
-        // FP32 vs FP64.  Mirrors the interpreter's `args.size & 1`
-        // dispatch in interpreter.h.
-        const bool is_double = (args.size & 1);
+        const bool is_double = args.size & 1;
         if (is_double && !args.q) { Undefined(); return; }
         SimdRegister xn = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
-        if (is_double) {
+        if (!success()) return;
+        // Inactive lanes must not raise exceptions.
+        if (args.q) {
+          LoadVReg(xn, args.rn);
+        } else {
+          as_.Movq(xn, {.base = Assembler::rbp, .disp = vn_off});
+        }
+        if (ties_away) {
+          EmitFrinta(xn, is_double);
+          if (!success()) return;
+        } else if (is_double) {
           as_.Roundpd(xn, xn, round_imm);
         } else {
           as_.Roundps(xn, xn, round_imm);
         }
-        if (!args.q) MaskLow64(xn);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
+        StoreVReg(args.rd, xn);
         return;
       }
-      // Vector FRINTA (FP32 .2S/.4S, FP64 .2D, FP16 .4H/.8H) -- "round to
-      // nearest, ties away".
-      // x86 ROUNDPS/PD has no ties-away mode, so use the identity
-      //     FRINTA(x) = trunc(x + copysign(0.5, x))
-      // already used by the scalar FRINTA JIT path.  Per-lane:
-      // build (x AND sign_mask) OR half_pattern  ->  +/-0.5, add to x, ROUND
-      // imm=3.  Bit-exact against ARM for all finite/NaN/Inf inputs (the
-      // +0.5 nudge is a no-op when |x| >= 2^p; signed zeros preserved by
-      // ROUNDPS imm=3; NaN/Inf propagate through ADDPS/ADDPD).
-      // FP16 .4H/.8H runs the same trick in FP32 space via the F16C
-      // round-trip (Vcvtph2ps -> ADDPS + ROUNDPS imm=3 -> Vcvtps2ph
-      // imm=0).  Bit-exact for FP16 because: the widen-add-trunc-narrow
-      // sequence preserves ARM's RNA result at every FP16 input (the
-      // +0.5 nudge is exact in FP32; trunc gives an integer that, when
-      // |x| <= 2^11, is representable in FP16 directly; when |x| > 2^11,
-      // x itself is already integer in FP16 and trunc(x + sign*0.5) == x).
-      case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV: {
-        if (args.is_fp16) {
-          if (!host_platform::kHasF16C) { success_ = false; return; }
-          SimdRegister xlo = AllocTempSimdReg();
-          SimdRegister smask = AllocTempSimdReg();
-          SimdRegister half = AllocTempSimdReg();
-          SimdRegister tmp = AllocTempSimdReg();
-          if (!success()) { return; }
-          Register gp_half = AllocTempReg();
-          if (gp_half == no_register) { Undefined(); return; }
-          // Build FP32 sign-bit broadcast mask.
-          as_.Pcmpeqd(smask, smask);
-          as_.Pslld(smask, int8_t{31});
-          // Build pred(0.5) (FP32) broadcast across all 4 dwords (0.5 would round 0.4999.. up).
-          as_.Movl(gp_half, int32_t{0x3EFFFFFF});
-          as_.Movd(half, gp_half);
-          as_.Pshufd(half, half, static_cast<int8_t>(0x00));
-          if (!args.q) {
-            // .4H: 4 FP16 lanes in low 64 bits of Vn.
-            as_.Movq(xlo, {.base = Assembler::rbp, .disp = vn_off});
-            as_.Vcvtph2ps(xlo, xlo);
-            as_.Movdqa(tmp, xlo);
-            as_.Pand(tmp, smask);   // tmp = sign(xlo) in FP32 sign-bit position
-            as_.Por(tmp, half);     // tmp = copysign(0.5, xlo)
-            as_.Addps(xlo, tmp);
-            as_.Roundps(xlo, xlo, int8_t{0x03});
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
-            // Vcvtps2ph zeroes the upper 64 bits of xlo.
-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
-          } else {
-            SimdRegister xhi = AllocTempSimdReg();
-            if (!success()) { return; }
-            as_.Movdqu(xhi, {.base = Assembler::rbp, .disp = vn_off});
-            // Low half: widen lanes 0-3 into xlo.
-            as_.Vcvtph2ps(xlo, xhi);
-            // High half: shift xhi right 8 bytes, then widen.
-            as_.Psrldq(xhi, int8_t{8});
-            as_.Vcvtph2ps(xhi, xhi);
-            // FRINTA dance on low half; narrow immediately.
-            as_.Movdqa(tmp, xlo);
-            as_.Pand(tmp, smask);
-            as_.Por(tmp, half);
-            as_.Addps(xlo, tmp);
-            as_.Roundps(xlo, xlo, int8_t{0x03});
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
-            // FRINTA dance on high half; narrow.
-            as_.Movdqa(tmp, xhi);
-            as_.Pand(tmp, smask);
-            as_.Por(tmp, half);
-            as_.Addps(xhi, tmp);
-            as_.Roundps(xhi, xhi, int8_t{0x03});
-            as_.Vcvtps2ph(xhi, xhi, int8_t{0});
-            // Recombine: xhi << 8 bytes; xlo |= xhi.
-            as_.Pslldq(xhi, int8_t{8});
-            as_.Por(xlo, xhi);
-            as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
-          }
-          return;
-        }
-        // args.size for the FP variant of two-reg misc carries
-        // (bit23=a, bit22=sz).  The decoder only dispatches kFrintaV when
-        // bit23==0, so args.size is 0b00 (FP32 .2S/.4S) or 0b01 (FP64 .2D).
-        // Reject any sneaky out-of-range size defensively; mirrors the
-        // interpreter's `args.size & 1` FP32/FP64 dispatch (interpreter.h
-        // around line 5850).
-        if (args.size > 1) { Undefined(); return; }
-        const bool is_double = (args.size & 1);
-        if (is_double && !args.q) { Undefined(); return; }
-        // FP64 magnitude gate uses PCMPGTQ (SSE4.2).  Bail to interpreter
-        // on hosts that lack it (test only; Digitalis target CPUs have it).
-        if (is_double && !host_platform::kHasSSE4_2) {
-          success_ = false; return;
-        }
-        SimdRegister xn = AllocTempSimdReg();
-        SimdRegister copysign = AllocTempSimdReg();
-        SimdRegister half = AllocTempSimdReg();
-        SimdRegister abs_bits = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Movdqu(xn, {.base = Assembler::rbp, .disp = vn_off});
-        // Per-lane |bits(xn)| -- IEEE-754 bits compare as unsigned int for
-        // non-negative values; clearing the sign bit gives |bits(xn)|.
-        as_.Pcmpeqd(abs_bits, abs_bits);              // all-ones
-        if (is_double) {
-          as_.Psrlq(abs_bits, int8_t{1});             // 0x7FFF.. per lane
-        } else {
-          as_.Psrld(abs_bits, int8_t{1});             // 0x7FFFFFFF per lane
-        }
-        as_.Pand(abs_bits, xn);                       // |bits(xn)|
-        // Build the sign-bit mask in copysign, then AND with xn to extract
-        // per-lane sign bits.
-        as_.Pcmpeqd(copysign, copysign);
-        if (is_double) {
-          as_.Psllq(copysign, int8_t{63});
-        } else {
-          as_.Pslld(copysign, int8_t{31});
-        }
-        as_.Pand(copysign, xn);
-        // Build per-lane pred(0.5) broadcast in half (FP32: 0x3EFFFFFF, FP64:
-        // 0x3FDFFFFFFFFFFFFF).  Move via a GP scratch -> Movd/Movq -> Pshufd.
-        Register gp_half = AllocTempReg();
-        if (gp_half == no_register) { Undefined(); return; }
-        if (is_double) {
-          as_.Movq(gp_half, int64_t{0x3FDFFFFFFFFFFFFFLL});  // pred(0.5): 0.5 rounds 0.4999.. up
-          as_.Movq(half, gp_half);
-          // imm=0x44 = 01_00_01_00 -> broadcast low 64 bits across both
-          // 64-bit lanes of the XMM.
-          as_.Pshufd(half, half, static_cast<int8_t>(0x44));
-        } else {
-          as_.Movl(gp_half, int32_t{0x3EFFFFFF});  // pred(0.5)
-          as_.Movd(half, gp_half);
-          // imm=0x00 broadcast the low dword across all 4 dwords.
-          as_.Pshufd(half, half, static_cast<int8_t>(0x00));
-        }
-        // copysign |= half  -> per-lane sign(xn) * 0.5.
-        as_.Por(copysign, half);
-        // Per-lane magnitude gate.  Broadcast the threshold bit pattern
-        // (FP32 2^23 = 0x4B000000; FP64 2^52 = 0x4330000000000000) into
-        // `half` (its 0.5 contents are no longer needed) and per-lane
-        // signed-compare (threshold > abs_bits).  Both operands have
-        // their sign bits clear (threshold is positive; abs_bits had its
-        // sign bit masked), so signed and unsigned compare agree.
-        //
-        //   |x| <  threshold  ->  mask = all-ones  ->  addend preserved
-        //                          (add-half-and-trunc rounds correctly)
-        //   |x| >= threshold  ->  mask = 0         ->  addend zeroed
-        //                          (xn+0 = xn; ROUNDPS/PD is no-op for
-        //                          already-integer x, and propagates
-        //                          NaN/Inf unchanged per Intel SDM).
-        //
-        // Without this gate, RNE round-half-to-even would bump
-        // odd-mantissa integers >= 2^23 (FP32) / >= 2^52 (FP64) to the
-        // next even because the 0.5 nudge lands a tie below the LSB.
-        if (is_double) {
-          as_.Movq(gp_half, int64_t{0x4330000000000000LL});  // 2^52
-          as_.Movq(half, gp_half);
-          as_.Pshufd(half, half, static_cast<int8_t>(0x44));
-          as_.Pcmpgtq(half, abs_bits);
-        } else {
-          as_.Movl(gp_half, int32_t{0x4B000000});            // 2^23
-          as_.Movd(half, gp_half);
-          as_.Pshufd(half, half, static_cast<int8_t>(0x00));
-          as_.Pcmpgtd(half, abs_bits);
-        }
-        as_.Pand(copysign, half);   // zero addend in already-integer lanes
-        // xn += copysign(0.5, xn); truncate toward zero.
-        if (is_double) {
-          as_.Addpd(xn, copysign);
-          as_.Roundpd(xn, xn, int8_t{0x03});
-        } else {
-          as_.Addps(xn, copysign);
-          as_.Roundps(xn, xn, int8_t{0x03});
-        }
-        if (!args.q) MaskLow64(xn);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xn);
-        return;
-      }
+
       // Vector FSQRT (FP32 .2S/.4S, FP64 .2D, FP16 .4H/.8H) -- per-lane
       // square root.
       //   FP32/FP64: SSE SQRTPS / SQRTPD; default MXCSR rounding (RNE)

@@ -116,6 +116,10 @@ TEST(UContextLayout, SigcontextOffsetsMatchBionic) {
 }
 
 TEST(UContextLayout, FpsimdEmbeddedInReservedWithBionicMagic) {
+#if defined(__x86_64__)
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(_MM_MASK_MASK);
+#endif
   GuestContext ctx;
   CPUState cpu{};
   FillCpuState(&cpu);
@@ -150,9 +154,16 @@ TEST(UContextLayout, FpsimdEmbeddedInReservedWithBionicMagic) {
       << "missing NULL terminator magic after FPSIMD block";
   EXPECT_EQ(ReadAt<uint32_t>(reserved, kFpsimdContextSize + 4), 0u)
       << "missing NULL terminator size after FPSIMD block";
+#if defined(__x86_64__)
+  _mm_setcsr(saved);
+#endif
 }
 
 TEST(UContextLayout, RestoreRoundTrip) {
+#if defined(__x86_64__)
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(_MM_MASK_MASK);
+#endif
   GuestContext ctx;
   CPUState orig{};
   FillCpuState(&orig);
@@ -175,9 +186,16 @@ TEST(UContextLayout, RestoreRoundTrip) {
   for (size_t i = 0; i < 32; ++i) {
     EXPECT_EQ(restored.v[i], orig.v[i]) << "v[" << i << "] round-trip";
   }
+#if defined(__x86_64__)
+  _mm_setcsr(saved);
+#endif
 }
 
 TEST(UContextLayout, RestoreHonorsHandlerWritesToReserved) {
+#if defined(__x86_64__)
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(_MM_MASK_MASK);
+#endif
   // Simulates a guest signal handler that modifies vregs by writing into the
   // FPSIMD block embedded in __reserved (the Bionic-spec location). The
   // subsequent Restore must reflect the handler's changes, not the original
@@ -217,6 +235,42 @@ TEST(UContextLayout, RestoreHonorsHandlerWritesToReserved) {
       << "Restore must read fpsr from __reserved so handler writes propagate";
   EXPECT_EQ(restored.cached_fpcr, handler_fpcr)
       << "Restore must read fpcr from __reserved so handler writes propagate";
+#if defined(__x86_64__)
+  _mm_setcsr(saved);
+#endif
 }
+
+#if defined(__x86_64__)
+TEST(UContextLayout, RestoreOnlyChangedFloatingPointFields) {
+  constexpr uint32_t kQc = 1u << 27;
+  constexpr uint32_t kFz = 1u << 24;
+  constexpr uint32_t kMxcsr = _MM_MASK_MASK | _MM_ROUND_DOWN | _MM_EXCEPT_DENORM |
+                              _MM_EXCEPT_INVALID | _MM_EXCEPT_DIV_ZERO | _MM_EXCEPT_INEXACT;
+  auto restore = [](uint32_t fpsr, uint32_t fpcr) {
+    GuestContext ctx;
+    CPUState cpu{};
+    const uint32_t saved = _mm_getcsr();
+    _mm_setcsr(kMxcsr);
+    ctx.Save(&cpu);
+    auto* reserved = static_cast<uint8_t*>(ctx.ptr()) + kUcMcontextOff + kReservedOff;
+    std::memcpy(reserved + kFpsimdFpsrOff, &fpsr, sizeof(fpsr));
+    std::memcpy(reserved + kFpsimdFpcrOff, &fpcr, sizeof(fpcr));
+    ctx.Restore(&cpu);
+    const uint32_t mxcsr = _mm_getcsr();
+    const uint32_t flags = cpu.emulated_fpsr | (mxcsr & 1u) | ((mxcsr >> 1) & 0x1eu);
+    _mm_setcsr(saved);
+    EXPECT_EQ(cpu.cached_fpcr, fpcr);
+    EXPECT_EQ(flags, fpsr);
+    return mxcsr;
+  };
+  EXPECT_EQ(restore(0, 1u << 22), _MM_MASK_MASK | _MM_ROUND_UP | _MM_EXCEPT_DENORM);
+  constexpr uint32_t kFlags = 0x13u;  // IOC, DZC, IXC
+  EXPECT_EQ(restore(kFlags | kQc, 0), kMxcsr);
+  EXPECT_EQ(restore(kFlags, kFz), kMxcsr | 0x8040u);
+  EXPECT_EQ(restore(kFlags & ~2u, 0), kMxcsr & ~_MM_EXCEPT_DIV_ZERO);
+  EXPECT_EQ(restore(0, 0), _MM_MASK_MASK | _MM_ROUND_DOWN | _MM_EXCEPT_DENORM);
+}
+
+#endif
 
 }  // namespace berberis

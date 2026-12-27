@@ -18,6 +18,7 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#include <xmmintrin.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -31,6 +32,7 @@
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime/execute_guest.h"
 #include "berberis/runtime_primitives/host_code.h"
@@ -399,6 +401,61 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeLoopExitingIntoSvc) {
   EXPECT_EQ(memcmp(buf, message, sizeof(message)), 0);
   close(pipefd[0]);
   close(pipefd[1]);
+}
+
+TEST_F(Arm64RuntimeTranslator, FpRoundingAndExceptions) {
+  auto check = [](uint32_t insn, uint64_t input, uint64_t expected, uint32_t exceptions) {
+    SCOPED_TRACE(insn);
+    // Reach the heavy tier's default minimum region size.
+    uint32_t code[21];
+    code[0] = insn;
+    std::fill_n(code + 1, 18, 0xd503201fu);
+    code[19] = 0xd65f03c0;  // ret
+    code[20] = 0xd503201f;  // stop
+    const GuestAddr pc = ToGuestAddr(code);
+    ScopedGuestExecRegion exec(pc, sizeof(code));
+    for (int tier : {0, 1, 2}) {
+      SCOPED_TRACE(tier);
+      ThreadState state{};
+      state.cpu.insn_addr = pc;
+      state.cpu.v[1] = (static_cast<__uint128_t>(0x7f8000017f800001ULL) << 64) | input;
+      state.cpu.cached_fpcr = 1u << 22;  // round toward positive infinity
+      HostCode entry = nullptr;
+      if (tier != 0) {
+        auto [ok, piece, size, kind] = tier == 1 ? TryLiteTranslateAndInstallRegion(pc)
+                                                 : HeavyOptimizeAndInstallRegion(pc);
+        ASSERT_TRUE(ok);
+        ASSERT_EQ(size, 80u);
+        state.cpu.x[30] = ToGuestAddr(&code[20]);
+        entry = AsHostCode(piece.code);
+      }
+      const auto saved = _mm_getcsr();
+      _mm_setcsr(_MM_MASK_MASK | _MM_ROUND_UP);
+      if (tier == 0) {
+        InterpretInsn(&state);
+      } else {
+        TestingRunGeneratedCode(&state, entry, ToGuestAddr(&code[20]));
+      }
+      const auto flags = _mm_getcsr() & _MM_EXCEPT_MASK;
+      _mm_setcsr(saved);
+      EXPECT_EQ(static_cast<uint64_t>(state.cpu.v[0]), expected);
+      EXPECT_EQ(static_cast<uint64_t>(state.cpu.v[0] >> 64), 0u);
+      EXPECT_EQ(state.cpu.emulated_fpsr | (flags & 1u) | ((flags >> 1) & 0x1eu), exceptions);
+    }
+  };
+  // Scalar 2.5 with an unused sNaN above it, and a pair of 2.5s.
+  constexpr uint64_t kScalar = 0x7f80000140200000;
+  constexpr uint64_t kPair = 0x4020000040200000;
+  check(0x1e244020, kScalar, 0x40000000, 0);  // FRINTN
+  check(0x1e264020, kScalar, 0x40400000, 0);  // FRINTA
+  check(0x1e274020, kScalar, 0x40400000, 16);  // FRINTX
+  check(0x1e27c020, kScalar, 0x40400000, 0);  // FRINTI
+  check(0x2e218820, kPair, 0x4040000040400000, 0);  // FRINTA V
+  check(0x2e219820, kPair, 0x4040000040400000, 16);  // FRINTX V
+  check(0x2ea19820, kPair, 0x4040000040400000, 0);  // FRINTI V
+  check(0x1e202028, 0x7fc00000, 0, 0);  // FCMP S1, #0.0 with qNaN
+  check(0x1e202038, 0x7fc00000, 0, 1);  // FCMPE S1, #0.0 with qNaN
+  check(0x1e202028, 0x7f800001, 0, 1);  // FCMP S1, #0.0 with sNaN
 }
 
 }  // namespace

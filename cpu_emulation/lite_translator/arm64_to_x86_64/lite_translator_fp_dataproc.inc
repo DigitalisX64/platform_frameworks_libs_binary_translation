@@ -23,6 +23,63 @@
 //   FpDataProc1, EmitArmFpMinMax, FpDataProc2, FpCompare, FpConditionalCompare,
 //   BuildUnsignedEstimateTable, UnsignedEstimateTable
 
+  // Round to nearest even, then correct only ties rounded toward zero.
+  // The residual x - r is exact. Subtract zero instead for identical lanes
+  // (including infinities) to avoid inf - inf. An integer cannot equal 0.5.
+  // Add a signed zero on other lanes so a rounded -0 stays negative.
+  void EmitFrinta(SimdRegister x, bool is_double, SimdRegister hi = no_simd_register) {
+    SimdRegister rounded = AllocTempSimdReg();
+    SimdRegister sign = AllocTempSimdReg();
+    SimdRegister tmp = AllocTempSimdReg();
+    SimdRegister half = AllocTempSimdReg();
+    Register bits = AllocTempReg();
+    if (!success()) return;
+    if (is_double) {
+      as_.Movq(bits, int64_t{0x3fe0000000000000});
+      as_.Movq(half, bits);
+      as_.Pshufd(half, half, int8_t{0x44});
+    } else {
+      as_.Movl(bits, int32_t{0x3f000000});
+      as_.Movd(half, bits);
+      as_.Pshufd(half, half, int8_t{0});
+    }
+    auto round = [&](SimdRegister value) {
+      as_.Pcmpeqd(sign, sign);
+      as_.Movdqa(tmp, value);
+      if (is_double) {
+        as_.Psllq(sign, int8_t{63});
+        as_.Roundpd(rounded, value, int8_t{0x08});
+        as_.Pcmpeqq(tmp, rounded);
+      } else {
+        as_.Pslld(sign, int8_t{31});
+        as_.Roundps(rounded, value, int8_t{0x08});
+        as_.Pcmpeqd(tmp, rounded);
+      }
+      as_.Pand(sign, value);
+      as_.Pandn(tmp, rounded);
+      if (is_double) {
+        as_.Subpd(value, tmp);
+        as_.Pxor(value, sign);
+        as_.Pcmpeqq(value, half);
+      } else {
+        as_.Subps(value, tmp);
+        as_.Pxor(value, sign);
+        as_.Pcmpeqd(value, half);
+      }
+      as_.Pand(value, half);
+      as_.Por(value, sign);
+      if (is_double) {
+        as_.Addpd(value, value);
+        as_.Addpd(value, rounded);
+      } else {
+        as_.Addps(value, value);
+        as_.Addps(value, rounded);
+      }
+    };
+    round(x);
+    if (hi != no_simd_register) round(hi);
+  }
+
   void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
     // JIT path for FP one-source ops across FP16/FP32/FP64.
     //
@@ -34,26 +91,9 @@
     //                   round-trip with SQRTSS at FP16.
     //   FRINTN/M/P/Z/X/I :  ROUNDSS / ROUNDSD natively at FP32/FP64;
     //                   F16C round-trip with ROUNDSS at FP16.
-    //   FRINTA        : ARM ties-to-away has no native x86 ROUND* imm.
-    //                   Lowered as: dst = trunc(src + copysign(0.5, src)).
-    //                   Half goes through F16C round-trip; FP32/FP64 use
-    //                   ADDSS+ROUNDSS / ADDSD+ROUNDSD on a GP-built half.
-    //   FCVT between precisions : interpreter (different dst layouts).
-    //
-    // ROUNDSS / ROUNDSD imm[3:0]:
-    //   bit 3   : SAE (suppress all FP exceptions)
-    //   bit 2   : 1 -> route rounding through MXCSR.RC (NEVER set here;
-    //             Berberis doesn't sync MXCSR.RC with guest FPCR.RMode)
-    //   bits[1:0] : rounding mode when bit 2 == 0:
-    //     00 = RNE (FRINTN)
-    //     01 = -inf (FRINTM)
-    //     10 = +inf (FRINTP)
-    //     11 = zero (FRINTZ)
-    //   FRINTX uses current FPCR (assume default RNE) and signals Inexact
-    //     -> imm 0x00.
-    //   FRINTI uses current FPCR without raising Inexact -> imm 0x08
-    //     (SAE + RNE).  Berberis doesn't track FPSR yet, so the SAE bit
-    //     is documentary; setting it keeps the lowering spec-faithful.
+    //   FRINTA rounds ties away from zero, see EmitFrinta.
+    // ROUND bit 3 suppresses inexact. Only FRINTX reports it.
+    // FRINTI and FRINTX select MXCSR.RC with bit 2.
     //
     // The F16C round-trip is exact for FP16 FSQRT / FRINT* because
     // binary32's 24-bit mantissa fully covers a single-rounding narrowing
@@ -129,44 +169,17 @@
         return;
       }
 
-      // FRINTA Hd, Hn: ties-to-away in FP32 space via the canonical
-      // add-copysign(0.5)-then-truncate trick.  Build the copysign value
-      // in a GP register from the FP16 sign bit, widen src via F16C, do
-      // the ADDSS + ROUNDSS imm=3 (truncate), and narrow back.
-      if (args.opcode == 0b001100) {
-        SimdRegister xmm_val = AllocTempSimdReg();
-        SimdRegister xmm_half = AllocTempSimdReg();
-        if (!success()) { return; }
-        Register tmp = AllocTempReg();
-        // bits-of-copysign(0.5_fp32, src_fp16): sign of FP16 src shifted to
-        // FP32 sign-bit position, OR'd with the FP32 mantissa/exponent bits
-        // of pred(0.5) (0x3EFFFFFF).
-        as_.Movzxwl(tmp, {.base = Assembler::rbp, .disp = src_offset});
-        as_.Andl(tmp, int32_t{0x00008000});
-        as_.Shll(tmp, int8_t{16});
-        as_.Orl(tmp, int32_t{0x3EFFFFFF});  // the float below 0.5 (see FRINTA FP32 below)
-        as_.Movd(xmm_half, tmp);
-        as_.Pxor(xmm_val, xmm_val);
-        as_.Pinsrw(xmm_val, {.base = Assembler::rbp, .disp = src_offset},
-                   int8_t{0});
-        as_.Vcvtph2ps(xmm_val, xmm_val);
-        as_.Addss(xmm_val, xmm_half);
-        as_.Roundss(xmm_val, xmm_val, int8_t{0x03});  // truncate toward 0
-        as_.Vcvtps2ph(xmm_val, xmm_val, int8_t{0});
-        as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_val);
-        return;
-      }
-
       int8_t round_imm = 0;
       bool is_sqrt = false;
       switch (args.opcode) {
         case 0b000011: is_sqrt = true; break;       // FSQRT
-        case 0b001000: round_imm = 0x00; break;     // FRINTN
-        case 0b001001: round_imm = 0x02; break;     // FRINTP
-        case 0b001010: round_imm = 0x01; break;     // FRINTM
-        case 0b001011: round_imm = 0x03; break;     // FRINTZ
-        case 0b001110: round_imm = 0x00; break;     // FRINTX
-        case 0b001111: round_imm = 0x08; break;     // FRINTI
+        case 0b001100: break;                       // FRINTA
+        case 0b001000: round_imm = 0x08; break;     // FRINTN
+        case 0b001001: round_imm = 0x0A; break;     // FRINTP
+        case 0b001010: round_imm = 0x09; break;     // FRINTM
+        case 0b001011: round_imm = 0x0B; break;     // FRINTZ
+        case 0b001110: round_imm = 0x04; break;     // FRINTX
+        case 0b001111: round_imm = 0x0C; break;     // FRINTI
         default:
           // Unknown FP16 unary opcode -> interpreter.
           success_ = false;
@@ -180,6 +193,9 @@
       as_.Vcvtph2ps(xmm, xmm);
       if (is_sqrt) {
         as_.Sqrtss(xmm, xmm);
+      } else if (args.opcode == 0b001100) {
+        EmitFrinta(xmm, /*is_double=*/false);
+        if (!success()) return;
       } else {
         as_.Roundss(xmm, xmm, round_imm);
       }
@@ -286,83 +302,16 @@
       return;
     }
 
-    // FRINTA Sd/Dd, Sn/Dn: ties-to-away has no native ROUND* imm.
-    // Lowered as: dst = trunc(src + copysign(0.5, src)), gated on
-    // magnitude.  For |x| >= 2^23 (FP32) / 2^52 (FP64) x is already an
-    // exact integer (FP step >= 1 at that magnitude), so adding 0.5
-    // lands a tie below the LSB and RNE round-half-to-even would bump
-    // odd values to the next even — skip the add in that range and
-    // trunc directly (trunc on an exact integer is a no-op).  NaN /
-    // +/-Inf bits also exceed the threshold and skip the add; ROUNDSS/SD
-    // preserves NaN and Inf per Intel SDM.
-    if (args.opcode == 0b001100) {
-      SimdRegister xmm_val = AllocTempSimdReg();
-      SimdRegister xmm_half = AllocTempSimdReg();
-      SimdRegister xmm_zero = AllocTempSimdReg();
-      if (!success()) { return; }
-      Register tmp = AllocTempReg();
-      Register sign_tmp = AllocTempReg();
-      // Load src into xmm_val first so the magnitude gate can read its
-      // bits without a second memory round-trip.
+    if (args.opcode == 0b001100) {  // FRINTA
+      SimdRegister x = AllocTempSimdReg();
+      if (!success()) return;
       if (is_double) {
-        as_.Movsd(xmm_val, {.base = Assembler::rbp, .disp = src_offset});
+        as_.Movsd(x, {.base = Assembler::rbp, .disp = src_offset});
       } else {
-        as_.Movss(xmm_val, {.base = Assembler::rbp, .disp = src_offset});
+        as_.Movss(x, {.base = Assembler::rbp, .disp = src_offset});
       }
-      // Magnitude gate via integer-domain compare on |bits(x)|.  IEEE-754
-      // bits compare as unsigned int for non-negative values; clearing
-      // the sign bit gives |bits(x)|.  Compare against the bit pattern
-      // of 2^23 (FP32) / 2^52 (FP64).
-      Assembler::Label* skip_add = as_.MakeLabel();
-      if (is_double) {
-        as_.Movq(sign_tmp, xmm_val);
-        as_.Movq(tmp, static_cast<int64_t>(0x7FFFFFFFFFFFFFFFLL));
-        as_.Andq(sign_tmp, tmp);
-        as_.Movq(tmp, static_cast<int64_t>(0x4330000000000000LL));  // 2^52
-        as_.Cmpq(sign_tmp, tmp);
-        as_.Jcc(Assembler::Condition::kAboveEqual, *skip_add);
-      } else {
-        as_.Movd(sign_tmp, xmm_val);
-        as_.Andl(sign_tmp, int32_t{0x7FFFFFFF});
-        as_.Cmpl(sign_tmp, int32_t{0x4B000000});  // 2^23
-        as_.Jcc(Assembler::Condition::kAboveEqual, *skip_add);
-      }
-      // |x| < threshold: build copysign(0.5, x) and add to xmm_val.
-      if (is_double) {
-        // FP64: high 32 bits hold sign+exp; low 32 of 0.5_fp64 are zero.
-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = src_offset + 4});
-        as_.Andl(tmp, static_cast<int32_t>(0x80000000));  // sign bit only
-        as_.Orl(tmp, int32_t{0x3FDFFFFF});                 // |= high32(pred(0.5d))
-        as_.Pcmpeqd(xmm_half, xmm_half);                   // low32(pred(0.5d)) = ~0
-        as_.Pinsrd(xmm_half, tmp, int8_t{1});              // copysign(pred(0.5d), src)
-        as_.Addsd(xmm_val, xmm_half);
-      } else {
-        // FP32: one word holds sign+exp+mantissa.
-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = src_offset});
-        as_.Andl(tmp, static_cast<int32_t>(0x80000000));  // sign bit only
-        // Adding the float just below 0.5 (adding 0.5 itself would round 0.49999997 up to 1).
-        as_.Orl(tmp, int32_t{0x3EFFFFFF});                 // |= bits of pred(0.5)
-        as_.Movd(xmm_half, tmp);                           // copysign(pred(0.5), src)
-        as_.Addss(xmm_val, xmm_half);
-      }
-      as_.Bind(skip_add);
-      // Truncate toward zero (no-op for the skip-add path; rounds away
-      // from zero for the add-half path because adding sign(x)*0.5
-      // pushed |x| up by half).
-      if (is_double) {
-        as_.Roundsd(xmm_val, xmm_val, int8_t{0x03});
-      } else {
-        as_.Roundss(xmm_val, xmm_val, int8_t{0x03});
-      }
-      // Write back to v[d], zeroing the high 64 bits of the scalar
-      // AArch64 layout.
-      as_.Pxor(xmm_zero, xmm_zero);
-      as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_zero);
-      if (is_double) {
-        as_.Movsd({.base = Assembler::rbp, .disp = dst_offset}, xmm_val);
-      } else {
-        as_.Movss({.base = Assembler::rbp, .disp = dst_offset}, xmm_val);
-      }
+      EmitFrinta(x, is_double);
+      if (success()) StoreFpResult(args.rd, x, is_double ? 8 : 4);
       return;
     }
 
@@ -436,12 +385,12 @@
     bool is_sqrt = false;
     switch (args.opcode) {
       case 0b000011: is_sqrt = true; break;       // FSQRT
-      case 0b001000: round_imm = 0x00; break;     // FRINTN
-      case 0b001001: round_imm = 0x02; break;     // FRINTP
-      case 0b001010: round_imm = 0x01; break;     // FRINTM
-      case 0b001011: round_imm = 0x03; break;     // FRINTZ
-      case 0b001110: round_imm = 0x00; break;     // FRINTX
-      case 0b001111: round_imm = 0x08; break;     // FRINTI
+      case 0b001000: round_imm = 0x08; break;     // FRINTN
+      case 0b001001: round_imm = 0x0A; break;     // FRINTP
+      case 0b001010: round_imm = 0x09; break;     // FRINTM
+      case 0b001011: round_imm = 0x0B; break;     // FRINTZ
+      case 0b001110: round_imm = 0x04; break;     // FRINTX
+      case 0b001111: round_imm = 0x0C; break;     // FRINTI
       default:
         // Unknown FP unary opcode -> interpreter.
         success_ = false;
@@ -667,6 +616,17 @@
     StoreFpResult(args.rd, xmm_n, is_double ? 8 : 4);
   }
 
+  // COMIS signals on any NaN, UCOMIS only on a signaling NaN. Both set the same flags.
+  void EmitFpCompare(SimdRegister n, SimdRegister m, bool is_double, bool signal_nans) {
+    if (signal_nans) {
+      if (is_double) as_.Comisd(n, m);
+      else as_.Comiss(n, m);
+    } else {
+      if (is_double) as_.Ucomisd(n, m);
+      else as_.Ucomiss(n, m);
+    }
+  }
+
   void FpCompare(const Decoder::FpCompareArgs& args) {
     // FCMP Sn, Sm / FCMP Dn, Dm / FCMP Hn, Hm: compare and set NZCV flags.
     if (args.ftype == 0b10) { Undefined(); return; }
@@ -689,9 +649,9 @@
       } else {
         as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
       }
-      as_.Ucomisd(xmm_n, xmm_m);
+      EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
     } else if (is_half) {
-      // Widen both operands FP16->FP32 via F16C, then UCOMISS. FP16 zero
+      // Widen both operands FP16->FP32 via F16C, then compare. FP16 zero
       // (0x0000) round-trips through Vcvtph2ps to FP32 +0.0, so the with_zero
       // path simply leaves xmm_m as Pxor'd (FP32 zero in lane 0).
       as_.Pxor(xmm_n, xmm_n);
@@ -704,7 +664,7 @@
         as_.Pinsrw(xmm_m, {.base = Assembler::rbp, .disp = src_m_off}, int8_t{0});
         as_.Vcvtph2ps(xmm_m, xmm_m);
       }
-      as_.Ucomiss(xmm_n, xmm_m);
+      EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
     } else {
       as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
       if (args.with_zero) {
@@ -712,7 +672,7 @@
       } else {
         as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
       }
-      as_.Ucomiss(xmm_n, xmm_m);
+      EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
     }
 
     // fix: emit the correct FP-specific ARM NZCV
@@ -725,12 +685,12 @@
     EmitStoreArmFpNZCV();
   }
 
-  // FCCMP / FCCMPE: if cond evaluates true, perform UCOMISS/UCOMISD and map
+  // FCCMP / FCCMPE: if cond evaluates true, perform the FP compare and map
   // x86 EFLAGS -> ARM NZCV via EmitStoreArmFpNZCV (same as FCMP); otherwise
   // write the immediate NZCV field directly to ThreadState::cpu.flags.
   //
   // ftype 00 (S), 01 (D) and 11 (H, Armv8.2-FP16) are all encoded; 10 is
-  // reserved.  FP16 widens both operands to FP32 via F16C (UCOMISS), matching
+  // reserved.  FP16 widens both operands to FP32 via F16C, matching
   // FpCompare; without host F16C the region bails to the interpreter.
   //
   // Layout mirrors the integer ConditionalSelect / FCSEL NZCV decoder:
@@ -738,16 +698,10 @@
   //   2. Write the nzcv immediate into ThreadState::cpu.flags (FALSE default).
   //   3. Condition switch: each arm Jcc-s to `done` if the condition is FALSE
   //      (so the imm just written wins).
-  //   4. Fall-through = condition TRUE: do the UCOMIS compare, then
+  //   4. Fall-through = condition TRUE: do the FP compare, then
   //      EmitStoreArmFpNZCV reads x86 EFLAGS and overwrites cpu.flags.
   //   5. done.
   //
-  // The 'signal_nans' (FCCMPE) bit only changes the FP-exception behaviour
-  // (signal vs quiet) — the architectural NZCV output is identical for both
-  // FCCMP and FCCMPE.  UCOMISS/UCOMISD on x86 already signal on SNaN by
-  // setting #IA (matching FCCMPE), so we ignore the bit here; the host's
-  // SIMD floating-point exception path follows the same trap behaviour as
-  // a plain FpCompare.
   void FpConditionalCompare(const Decoder::FpConditionalCompareArgs& args) {
     if (args.ftype == 0b10) { Undefined(); return; }
     if (args.ftype == 0b11 && !host_platform::kHasF16C) { success_ = false; return; }
@@ -892,7 +846,7 @@
     if (is_double) {
       as_.Movsd(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
       as_.Movsd(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
-      as_.Ucomisd(xmm_n, xmm_m);
+      EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
     } else if (is_half) {
       // Widen both FP16 operands to FP32 via F16C, then UCOMISS (mirrors
       // FpCompare's half path).
@@ -902,11 +856,11 @@
       as_.Pxor(xmm_m, xmm_m);
       as_.Pinsrw(xmm_m, {.base = Assembler::rbp, .disp = src_m_off}, int8_t{0});
       as_.Vcvtph2ps(xmm_m, xmm_m);
-      as_.Ucomiss(xmm_n, xmm_m);
+      EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
     } else {
       as_.Movss(xmm_n, {.base = Assembler::rbp, .disp = src_n_off});
       as_.Movss(xmm_m, {.base = Assembler::rbp, .disp = src_m_off});
-      as_.Ucomiss(xmm_n, xmm_m);
+      EmitFpCompare(xmm_n, xmm_m, is_double, args.signal_nans);
     }
     EmitStoreArmFpNZCV();
 
