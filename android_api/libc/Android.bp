@@ -51,4 +51,15 @@ cc_library_shared {
         },
     },
 }
+
+cc_test_library {
+    name: "libberberis_proxy_libc_arm64_unit_tests",
+    defaults: ["berberis_arm64_defaults"],
+    host_supported: true,
+    srcs: [
+        "free_quarantine.cc",
+        "free_quarantine_test.cc",
+    ],
+    shared: { enabled: false },
+}
 // endregion

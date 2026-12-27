@@ -49,12 +49,17 @@ extern "C" void __real_free(void* ptr);
 namespace {
 
 constexpr size_t kQuarantineSize = 1024;
-std::atomic<void*> g_quarantine[kQuarantineSize];
-std::atomic<uint64_t> g_quarantine_idx{0};
+// Nine pointer slots put consecutive reservations on different 64-byte
+// cache lines. An odd stride permutes the power-of-two ring, so a slot is
+// reused every 1024 calls, even across uint64_t wraparound.
+constexpr uint64_t kSlotStride = 9;
+static_assert((kQuarantineSize & (kQuarantineSize - 1)) == 0 && kSlotStride % 2 == 1);
+alignas(64) std::atomic<void*> g_quarantine[kQuarantineSize];
+alignas(64) std::atomic<uint64_t> g_quarantine_idx{0};
 
 // Returns the evicted (oldest) pointer to actually free, or nullptr.
 void* QuarantineSwap(void* ptr) {
-  uint64_t i = g_quarantine_idx.fetch_add(1, std::memory_order_relaxed) % kQuarantineSize;
+  uint64_t i = g_quarantine_idx.fetch_add(kSlotStride, std::memory_order_relaxed) % kQuarantineSize;
   return g_quarantine[i].exchange(ptr, std::memory_order_acq_rel);
 }
 
