@@ -25,6 +25,11 @@
 #include "berberis/base/config.h"
 #include "berberis/base/forever_alloc.h"
 #include "berberis/guest_state/guest_addr.h"
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/runtime_primitives/fork_lock.h"
+#endif
+// endregion
 #include "berberis/runtime_library/runtime_library.h"
 #include "berberis/runtime_primitives/host_code.h"
 
@@ -32,6 +37,11 @@ namespace berberis {
 
 TranslationCache* TranslationCache::GetInstance() {
   static auto* g_translation_cache = NewForever<TranslationCache>();
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  g_translation_cache_fork_lock.Publish(g_translation_cache);
+#endif
+  // endregion
   return g_translation_cache;
 }
 
@@ -317,22 +327,23 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
   return invalidated_executable;
 }
 
-void TranslationCache::UnlockAfterFork(bool in_child) {
-  if (in_child) {
-    // Translating, wrapping and invalidated entries all need a completion
-    // from a thread that no longer exists. Keep finished translations.
-    translating_.clear();
-    for (auto it = guest_entries_.begin(); it != guest_entries_.end();) {
-      if (it->second.kind == GuestCodeEntry::Kind::kUnderProcessing) {
-        it->second.host_code->store(kEntryNotTranslated);
-        it = guest_entries_.erase(it);
-      } else {
-        ++it;
-      }
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+void TranslationCache::DiscardUnfinishedAfterFork() {
+  // Translating, wrapping and invalidated entries all need a completion
+  // from a thread that no longer exists. Keep finished translations.
+  translating_.clear();
+  for (auto it = guest_entries_.begin(); it != guest_entries_.end();) {
+    if (it->second.kind == GuestCodeEntry::Kind::kUnderProcessing) {
+      it->second.host_code->store(kEntryNotTranslated);
+      it = guest_entries_.erase(it);
+    } else {
+      ++it;
     }
   }
-  mutex_.unlock();
 }
+#endif
+// endregion
 
 void TranslationCache::TriggerGearShift(GuestAddr target, size_t range) {
   std::lock_guard<std::mutex> lock(mutex_);

@@ -21,6 +21,11 @@
 
 #include "berberis/base/forever_alloc.h"
 #include "berberis/runtime_primitives/exec_region_anonymous.h"
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/runtime_primitives/fork_lock.h"
+#endif
+// endregion
 
 #if defined(__BIONIC__)
 #include "berberis/runtime_primitives/exec_region_elf_backed.h"
@@ -47,17 +52,32 @@ void ResetAllExecRegions() {
 
 CodePool<ExecRegionAnonymousFactory>* GetDefaultCodePoolInstance() {
   static auto* g_code_pool = NewForever<CodePool<ExecRegionAnonymousFactory>>();
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  g_default_pool_fork_lock.Publish(&g_code_pool->MutexForFork());
+#endif
+  // endregion
   return g_code_pool;
 }
 
 CodePool<ExecRegionAnonymousFactory>* GetColdCodePoolInstance() {
   static auto* g_cold_code_pool = NewForever<CodePool<ExecRegionAnonymousFactory>>();
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  g_cold_pool_fork_lock.Publish(&g_cold_code_pool->MutexForFork());
+#endif
+  // endregion
   return g_cold_code_pool;
 }
 
 #if defined(__BIONIC__)
 CodePool<ExecRegionElfBackedFactory>* GetFunctionWrapperCodePoolInstance() {
   static auto* g_code_pool = NewForever<CodePool<ExecRegionElfBackedFactory>>();
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  g_wrapper_pool_fork_lock.Publish(&g_code_pool->MutexForFork());
+#endif
+  // endregion
   return g_code_pool;
 }
 #else
@@ -68,6 +88,11 @@ CodePool<ExecRegionAnonymousFactory>* GetFunctionWrapperCodePoolInstance() {
 
 DataPool* DataPool::GetInstance() {
   static auto* g_data_pool = NewForever<DataPool>();
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  g_data_pool_fork_lock.Publish(&g_data_pool->mutex_);
+#endif
+  // endregion
   return g_data_pool;
 }
 

@@ -25,10 +25,12 @@ GuestThread* AttachCurrentThread(bool register_dtor, bool* attached);
 void DetachCurrentThread();
 void InsertCurrentThread(GuestThread* thread, bool register_dtor);
 
+// region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 void BeforeGuestFork();
 void AfterGuestFork(bool in_child);
 #endif
+// endregion
 
 }  // namespace berberis
 

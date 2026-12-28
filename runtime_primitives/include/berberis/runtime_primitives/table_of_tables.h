@@ -108,6 +108,10 @@ class TableOfTables {
     default_memfd_ = -1;
   }
 
+  // region digitalis
+  std::mutex& MutexForFork() { return mutex_; }
+  // endregion
+
  private:
   struct SplitKey {
     // region digitalis - mask top bits before splitting so PAC (ARMv8.3

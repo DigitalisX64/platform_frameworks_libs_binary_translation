@@ -181,8 +181,22 @@ class TranslationCache {
     return address_map_.GetPointer(pc);
   }
 
-  void LockForFork() { mutex_.lock(); }
-  void UnlockAfterFork(bool in_child);
+  // region digitalis
+  // Ordinary cache operations acquire the cache before the address map.
+  // GetHostCodePtr and SetStop can also take the map lock on its own.
+  void lock() {
+    mutex_.lock();
+    address_map_.MutexForFork().lock();
+  }
+
+  void unlock() {
+    address_map_.MutexForFork().unlock();
+    mutex_.unlock();
+  }
+
+  void DiscardUnfinishedAfterFork();
+  std::mutex& AddressMapMutexForTesting() { return address_map_.MutexForFork(); }
+  // endregion
 
   void PreZygoteForkUnsafe() {
     // Zygote's fork doesn't allow unrecognized open file descriptors, so we close them.

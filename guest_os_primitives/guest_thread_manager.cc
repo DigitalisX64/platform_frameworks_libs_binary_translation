@@ -22,15 +22,19 @@
 #include <cstddef>      // size_t
 
 #include "berberis/base/checks.h"
-#include "berberis/base/host_signal.h"
-#include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 #include "berberis/instrument/guest_thread.h"
 #include "berberis/runtime_primitives/code_pool.h"  // ResetAllExecRegions
-#include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/base/host_signal.h"
+#include "berberis/base/scoped_errno.h"
+#include "berberis/runtime_primitives/fork_lock.h"
 #include "berberis/runtime_primitives/translation_cache.h"
+#endif
+// endregion
 #include "guest_thread_manager_impl.h"
 #include "guest_thread_map.h"
 #include "scoped_signal_blocker.h"
@@ -73,9 +77,9 @@ GuestThreadExitListenerFn RegisterGuestThreadExitListener(GuestThreadExitListene
   return old_listener;
 }
 
+// region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-// Guard the saved mask with the same locks as the snapshot. Concurrent
-// callers may share host TLS, but only one can be between these hooks.
+// The first gate also serializes saved masks for concurrent fork callers.
 static HostSigset g_pre_fork_mask;
 
 void BeforeGuestFork() {
@@ -83,45 +87,55 @@ void BeforeGuestFork() {
   HostSigset all, saved{};
   HostSigfillset(&all);
   RTSigprocmaskSyscallOrDie(SIG_BLOCK, &all, &saved);
-  TranslationCache::GetInstance()->LockForFork();
+  g_translation_cache_fork_lock.Lock();
   // WrapperCache::Insert installs code under its own lock. On glibc the
   // wrapper pool aliases the default pool, so lock it only once.
-  GuestFunctionWrapperMutexForFork().lock();
-  GetDefaultCodePoolInstance()->MutexForFork().lock();
-  GetColdCodePoolInstance()->MutexForFork().lock();
+  g_wrapper_cache_fork_lock.Lock();
+  g_default_pool_fork_lock.Lock();
+  g_cold_pool_fork_lock.Lock();
 #if defined(__BIONIC__)
-  GetFunctionWrapperCodePoolInstance()->MutexForFork().lock();
+  g_wrapper_pool_fork_lock.Lock();
 #endif
+  g_data_pool_fork_lock.Lock();
   // A signal handler can look up its thread while another lock is held.
-  GuestThreadMap::GetInstance()->MutexForFork().lock();
+  g_thread_map_fork_lock.Lock();
   g_pre_fork_mask = saved;
 }
 
 void AfterGuestFork(bool in_child) {
   ScopedErrno scoped_errno;
   HostSigset saved = g_pre_fork_mask;
-  GuestThreadMap::GetInstance()->MutexForFork().unlock();
+  g_thread_map_fork_lock.Unlock();
+  g_data_pool_fork_lock.Unlock();
 #if defined(__BIONIC__)
-  GetFunctionWrapperCodePoolInstance()->MutexForFork().unlock();
+  g_wrapper_pool_fork_lock.Unlock();
 #endif
-  GetColdCodePoolInstance()->MutexForFork().unlock();
-  GetDefaultCodePoolInstance()->MutexForFork().unlock();
-  GuestFunctionWrapperMutexForFork().unlock();
-  TranslationCache::GetInstance()->UnlockAfterFork(in_child);
+  g_cold_pool_fork_lock.Unlock();
+  g_default_pool_fork_lock.Unlock();
+  g_wrapper_cache_fork_lock.Unlock();
+  if (in_child) {
+    if (auto* cache = g_translation_cache_fork_lock.TryGet()) {
+      cache->DiscardUnfinishedAfterFork();
+    }
+  }
+  g_translation_cache_fork_lock.Unlock();
   RTSigprocmaskSyscallOrDie(SIG_SETMASK, &saved, nullptr);
 }
 #endif
+// endregion
 
 // Not thread safe, not async signals safe!
 void InitGuestThreadManager() {
   // Here we don't need pthread_once, which is not reentrant due to spinlocks.
   CHECK_EQ(0, pthread_key_create(&g_guest_thread_key, GuestThreadDtor));
+  // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   // The libc proxy calls host fork() directly, bypassing CloneGuestThread.
   CHECK_EQ(0, pthread_atfork(BeforeGuestFork,
                             [] { AfterGuestFork(false); },
                             [] { AfterGuestFork(true); }));
 #endif
+  // endregion
 }
 
 GuestThread* GetCurrentGuestThread() {
