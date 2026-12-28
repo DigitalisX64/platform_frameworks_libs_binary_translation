@@ -5316,6 +5316,13 @@ class Decoder {
     uint8_t rn = GetBits<5, 5>();
     uint8_t rd = GetBits<0, 5>();
 
+    // Standard vector FRINT has no .1D form. Reject it before any tier
+    // can execute it, including fallback to the interpreter.
+    if ((opcode == 0b11000 || opcode == 0b11001) && (size & 1) && !q) {
+      Undefined();
+      return;
+    }
+
     AdvSimdTwoRegMiscOpcode op;
     // Armv8.2-FP16 across-lanes (FMAXV/FMINV/FMAXNMV/FMINNMV
     // on .4H/.8H) shares the across-lanes dispatch path with FP32 (.4S) and

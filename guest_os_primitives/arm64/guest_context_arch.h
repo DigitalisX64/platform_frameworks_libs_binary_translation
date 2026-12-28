@@ -43,6 +43,10 @@ class GuestContext {
     // Save everything.
     cpu_ = *cpu;
 #if defined(__x86_64__)
+    // This saves the live MXCSR for deferred delivery. During synchronous
+    // delivery inside HandleHostSignal, the kernel has already reset MXCSR.
+    // rt_sigreturn restores it from the host ucontext, so changes here cannot
+    // update the interrupted host FP state on that path.
     // Guest FPSR reads also include pending host arithmetic flags, except DE.
     mxcsr_ = _mm_getcsr();
     cpu_.emulated_fpsr |= (mxcsr_ & 1u) | ((mxcsr_ >> 1) & 0x1eu);

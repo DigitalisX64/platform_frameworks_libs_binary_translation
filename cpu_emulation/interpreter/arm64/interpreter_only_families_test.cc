@@ -125,6 +125,21 @@ TEST_F(Arm64InterpreterOnlyTest, FmaSingleZeroAndNaNs) {
 }
 
 #if defined(__x86_64__)
+TEST_F(Arm64InterpreterOnlyTest, IndexedDoubleMultiplyAccumulateIsFused) {
+  // (1 + 2^-27) * (1 - 2^-27) rounds to 1 if multiplied separately.
+  const auto saved = _mm_getcsr();
+  _mm_setcsr(_MM_MASK_MASK);
+  SetVReg(1, 0x3ff0000002000000, 0);
+  SetVReg(2, 0x3feffffffc000000, 0x3feffffffc000000);
+  SetVReg(0, 0xbff0000000000000, 0);
+  Interpret(0x5fc21820);  // FMLA D0, D1, V2.D[1]
+  EXPECT_VREG(0, 0xbc90000000000000ULL, 0u);
+  SetVReg(0, 0x3ff0000000000000, 0);
+  Interpret(0x5fc25020);  // FMLS D0, D1, V2.D[0]
+  _mm_setcsr(saved);
+  EXPECT_VREG(0, 0x3c90000000000000ULL, 0u);
+}
+
 TEST_F(Arm64InterpreterOnlyTest, DoubleFmaAtBinadeBoundary) {
   if (!host_platform::kHasFMA || !host_platform::kHasAVX) GTEST_SKIP();
   SetVReg(0, 0x3ff0000000000000, 0);

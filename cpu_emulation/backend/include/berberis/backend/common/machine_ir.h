@@ -244,8 +244,10 @@ class MachineInsn {
     regs_[i] = reg;
   }
 
+  // region digitalis
   // Some guest FP instructions update FPSR even when their result is dead.
   void set_has_side_effects() { kind_ = kMachineInsnSideEffects; }
+  // endregion
 
   [[nodiscard]] bool has_side_effects() const {
     return (kind_ == kMachineInsnSideEffects) || recovery_info_.bb ||
