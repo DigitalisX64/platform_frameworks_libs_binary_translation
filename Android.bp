@@ -397,7 +397,6 @@ cc_test_host {
         "libberberis_base",
         "libberberis_elf_backed_exec_region",
         "libberberis_instrument",
-        "libberberis_runtime_primitives",
         "libgmock",
     ],
     shared_libs: [
@@ -412,6 +411,9 @@ cc_test_host {
         "cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt",
     ],
     arch: {
+        x86: {
+            static_libs: ["libberberis_runtime_primitives"],
+        },
         x86_64: {
             static_libs: [
                 "libberberis_backend_arm64_to_x86_64",
@@ -420,6 +422,7 @@ cc_test_host {
                 // with ARM64 ThreadState layout for correct offsetof() in entry/exit code.
                 "libberberis_runtime_arm64",
                 "libberberis_runtime_primitives_arm64",
+                "libberberis_runtime_primitives_arm64_common",
                 "libberberis_guest_os_primitives_arm64",
                 "libberberis_guest_state_arm64",
                 "libberberis_heavy_optimizer_arm64",
@@ -675,7 +678,7 @@ cc_library_shared {
         "libberberis_elf_backed_exec_region",
         "libberberis_instrument",
         "libberberis_kernel_api_arm64",
-        "libberberis_runtime_primitives",
+        "libberberis_runtime_primitives_arm64_common",
         "libberberis_tinyloader",
     ],
     whole_static_libs: [

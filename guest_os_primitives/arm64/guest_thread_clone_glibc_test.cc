@@ -45,9 +45,12 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/runtime/berberis.h"
+#include "berberis/runtime_primitives/code_pool.h"
+#include "berberis/runtime_primitives/fork_lock.h"
 #include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
+#include "guest_thread_manager_impl.h"
 #include "guest_thread_map.h"
 
 namespace berberis {
@@ -284,6 +287,9 @@ void CheckForkSnapshot(bool libc) {
   auto* cache = TranslationCache::GetInstance();
   static uint32_t code[2];
   const GuestAddr pc = ToGuestAddr(code);
+  SlowFindGuestAddrByWrapperAddr(nullptr);  // Initialize the wrapper cache.
+  auto* wrapper_mutex = g_wrapper_cache_fork_lock.TryGet();
+  ASSERT_NE(wrapper_mutex, nullptr);
   auto* pending = cache->AddAndLockForTranslation(pc, 0);
   ASSERT_NE(pending, nullptr);
   auto* wrapping = cache->AddAndLockForWrapping(pc + 4);
@@ -291,7 +297,7 @@ void CheckForkSnapshot(bool libc) {
 
   std::atomic<bool> locked{false};
   std::thread worker([&] {
-    std::lock_guard<std::mutex> lock(GuestFunctionWrapperMutexForFork());
+    std::lock_guard<std::mutex> lock(*wrapper_mutex);
     locked = true;
     usleep(20000);
   });
@@ -300,8 +306,8 @@ void CheckForkSnapshot(bool libc) {
   if (pid == 0) {
     alarm(5);
     if (libc) ResetCurrentGuestThreadAfterFork(parent);
-    if (!GuestFunctionWrapperMutexForFork().try_lock()) _exit(1);
-    GuestFunctionWrapperMutexForFork().unlock();
+    if (!wrapper_mutex->try_lock()) _exit(1);
+    wrapper_mutex->unlock();
     if (GetCurrentGuestThread() != parent) _exit(2);
     if (!cache->AddAndLockForTranslation(pc, 0)) _exit(3);
     if (!cache->AddAndLockForWrapping(pc + 4)) _exit(4);
@@ -319,6 +325,40 @@ void CheckForkSnapshot(bool libc) {
   ASSERT_EQ(TEMP_FAILURE_RETRY(waitpid(pid, &status, 0)), pid);
   ASSERT_TRUE(WIFEXITED(status)) << status;
   EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST(GuestThreadCloneGlibcTest, ForkSnapshotLocksOnlyPublishedState) {
+  InitBerberis();
+  auto* cache = TranslationCache::GetInstance();
+  DataPool::GetInstance();
+  auto* data = g_data_pool_fork_lock.TryGet();
+  ASSERT_NE(data, nullptr);
+  auto* cold = g_cold_pool_fork_lock.TryGet();
+  auto* wrappers = g_wrapper_cache_fork_lock.TryGet();
+  std::atomic<bool> ready{false}, done{false};
+  bool map_locked = false, data_locked = false;
+  std::thread worker([&] {
+    while (!ready) std::this_thread::yield();
+    auto& map = cache->AddressMapMutexForTesting();
+    map_locked = !map.try_lock();
+    if (!map_locked) map.unlock();
+    data_locked = !data->try_lock();
+    if (!data_locked) data->unlock();
+    done = true;
+  });
+  BeforeGuestFork();
+  ready = true;
+  while (!done) std::this_thread::yield();
+  AfterGuestFork(false);
+  worker.join();
+  EXPECT_TRUE(map_locked);
+  EXPECT_TRUE(data_locked);
+  EXPECT_EQ(g_cold_pool_fork_lock.TryGet(), cold);
+  EXPECT_EQ(g_wrapper_cache_fork_lock.TryGet(), wrappers);
+  ASSERT_TRUE(cache->AddressMapMutexForTesting().try_lock());
+  cache->AddressMapMutexForTesting().unlock();
+  ASSERT_TRUE(data->try_lock());
+  data->unlock();
 }
 
 TEST(GuestThreadCloneGlibcTest, GuestForkSnapshot) {

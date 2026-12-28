@@ -20,6 +20,11 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/forever_alloc.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/runtime_primitives/fork_lock.h"
+#endif
+// endregion
 
 #include "guest_thread_map.h"
 
@@ -27,6 +32,11 @@ namespace berberis {
 
 GuestThreadMap* GuestThreadMap::GetInstance() {
   static auto* g_guest_thread_map = NewForever<GuestThreadMap>();
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  g_thread_map_fork_lock.Publish(&g_guest_thread_map->mutex_);
+#endif
+  // endregion
   return g_guest_thread_map;
 }
 

@@ -28,6 +28,11 @@
 #include "berberis/code_gen_lib/gen_wrapper.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/runtime_primitives/code_pool.h"
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/runtime_primitives/fork_lock.h"
+#endif
+// endregion
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/translation_cache.h"  // LookupGuestPC
 
@@ -57,10 +62,13 @@ class WrapperCache {
  public:
   static WrapperCache* GetInstance() {
     static auto* g_wrapper_cache = NewForever<WrapperCache>();
+    // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    g_wrapper_cache_fork_lock.Publish(&g_wrapper_cache->mutex_);
+#endif
+    // endregion
     return g_wrapper_cache;
   }
-
-  std::mutex& MutexForFork() { return mutex_; }
 
   HostCode Find(GuestAddr pc, const char* signature, HostCode guest_runner) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -74,11 +82,24 @@ class WrapperCache {
   // Another thread might have already inserted a wrapper for this key.
   // In this case, discard the new wrapper and return the existing one.
   HostCode Insert(GuestAddr pc, const char* signature, HostCode guest_runner, MachineCode* mc) {
+    // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    // On Bionic first use takes the dynamic linker lock. Do that before
+    // acquiring the wrapper lock, which a concurrent fork can wait on.
+    auto* pool = GetFunctionWrapperCodePoolInstance();
+#endif
+    // endregion
     std::lock_guard<std::mutex> lock(mutex_);
     std::pair<WrapperMap::iterator, bool> res = map_.insert(
         std::make_pair(std::make_tuple(pc, std::string(signature), guest_runner), nullptr));
     if (res.second) {
+      // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+      res.first->second = AsHostCode(pool->Add(mc));
+#else
       res.first->second = AsHostCode(GetFunctionWrapperCodePoolInstance()->Add(mc));
+#endif
+      // endregion
     }
     return res.first->second;
   }
@@ -109,10 +130,6 @@ class WrapperCache {
 IsAddressGuestExecutableFunc g_is_address_guest_executable_func = nullptr;
 
 }  // namespace
-
-std::mutex& GuestFunctionWrapperMutexForFork() {
-  return WrapperCache::GetInstance()->MutexForFork();
-}
 
 void InitGuestFunctionWrapper(IsAddressGuestExecutableFunc func) {
   g_is_address_guest_executable_func = func;
