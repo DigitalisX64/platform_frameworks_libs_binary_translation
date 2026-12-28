@@ -5325,6 +5325,10 @@ void HeavyOptimizerFrontend::FpDataProc1Lowering(const Decoder::FpDataProc1Args&
         GenRaw<x86_64::PsrldqXRegImm>(val.machine_reg(), int8_t{12});
       }
       if (args.opcode == 0b001100) {
+        if (is_double) {
+          // A forwarded 128-bit store can leave an inactive lane above Dn.
+          GenRaw<x86_64::MovqXRegXReg>(val.machine_reg(), val.machine_reg());
+        }
         EmitFrinta(val, is_double);
       } else if (is_double) {
         GenRaw<x86_64::RoundsdXRegXRegImm>(val.machine_reg(), val.machine_reg(), round_imm)
@@ -11840,6 +11844,8 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMiscLowering(const Decoder::AdvSimdTwo
         builder_.GenGetSimd<16>(xn.machine_reg(), vn_off);
       } else {
         builder_.GenGetSimd<8>(xn.machine_reg(), vn_off);
+        // Store forwarding can replace the narrow load with a full XMM copy.
+        GenRaw<x86_64::MovqXRegXReg>(xn.machine_reg(), xn.machine_reg());
       }
       round(xn, (args.size & 1) == 1);
       SetVRegFull(args.rd, xn, args.q);

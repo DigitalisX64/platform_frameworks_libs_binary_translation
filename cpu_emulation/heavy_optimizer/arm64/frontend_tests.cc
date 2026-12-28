@@ -6288,6 +6288,30 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FrintaVec4S) {
 }
 
 // Vector FRINTA .2S: 64-bit form must zero the upper 64 bits of Vd (Q=0).
+TEST_F(Arm64HeavyOptimizerFrontendTest, FrintIgnoresForwardedUpperLanes) {
+  // MOV V1.16B, V2.16B lets the optimizer forward a full-width store into
+  // the following low-half read. The upper lanes must never contribute flags.
+  auto check = [&](uint32_t insn, uint64_t low, uint64_t high, uint64_t expected) {
+    SCOPED_TRACE(insn);
+    const uint32_t code[] = {OrrVec(true, 1, 2, 2), insn};
+    SetV128(&state_, 2, low, high);
+    bool ok = false;
+    const auto saved = _mm_getcsr();
+    _mm_setcsr(_MM_MASK_MASK);
+    RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
+    const auto flags = _mm_getcsr() & _MM_EXCEPT_MASK;
+    _mm_setcsr(saved);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(VLo64(&state_, 0), expected);
+    EXPECT_EQ(VUpperHi64(&state_, 0), 0u);
+    EXPECT_EQ(VUpperHi64(&state_, 1), high);
+    EXPECT_EQ(flags, 0u);
+  };
+  check(FrintaD(0, 1), 0x4004000000000000, 0x7ff0000000000001, 0x4008000000000000);
+  check(FrintaVec(false, 0, 1), Pack2xF32(2.5f, -0.5f), 0x7f800001, Pack2xF32(3, -1));
+  check(0x2e219820, Pack2xF32(2, 1), Pack2xF32(0.5f, 0), Pack2xF32(2, 1));  // FRINTX
+}
+
 TEST_F(Arm64HeavyOptimizerFrontendTest, FrintaVec2S) {
   static const uint32_t code[] = {FrintaVec(/*q=*/false, 0, 1)};
   SetV128(&state_, 1, Pack2xF32(3.5f, -0.5f), 0xDEADBEEFDEADBEEFull);

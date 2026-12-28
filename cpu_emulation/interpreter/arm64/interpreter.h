@@ -5416,13 +5416,12 @@ class Interpreter {
   static F Frint(F x) {
 #if defined(__x86_64__)
     if (host_platform::kHasSSE4_1) {
-      F result;
       if constexpr (std::is_same_v<F, float>) {
-        asm volatile("roundss %2, %1, %0" : "=x"(result) : "x"(x), "i"(mode));
+        asm volatile("roundss %1, %0, %0" : "+x"(x) : "i"(mode));
       } else {
-        asm volatile("roundsd %2, %1, %0" : "=x"(result) : "x"(x), "i"(mode));
+        asm volatile("roundsd %1, %0, %0" : "+x"(x) : "i"(mode));
       }
-      return result;
+      return x;
     }
 #endif
     if constexpr (mode == 0x08) return FpRoundToIntegral(x, FpRound::kNearest);
@@ -8646,10 +8645,8 @@ class Interpreter {
           r = FpNaNResult(n_lane * m_lane, {n_lane, m_lane});
           break;
         case Op::kFmla:
-          r = d_lane + n_lane * m_lane;
-          break;
         case Op::kFmls:
-          r = d_lane - n_lane * m_lane;
+          r = FpMulAdd(d_lane, args.opcode == Op::kFmls ? -n_lane : n_lane, m_lane);
           break;
         default:
           Undefined();

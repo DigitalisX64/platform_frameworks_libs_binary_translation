@@ -326,6 +326,20 @@ Recorder Decode(uint32_t enc) {
   return rec;
 }
 
+TEST(Arm64DecoderTest, FrintVectorShapes) {
+  // FRINT{N,P,M,Z,A,X,I} allow .2S, .4S and .2D, but never .1D.
+  for (uint32_t op : {0x0e218820u, 0x0ea18820u, 0x0e219820u, 0x0ea19820u,
+                      0x2e218820u, 0x2e219820u, 0x2ea19820u}) {
+    SCOPED_TRACE(op);
+    constexpr uint32_t kDouble = 1u << 22;
+    constexpr uint32_t kQ = 1u << 30;
+    EXPECT_STREQ(Decode(op).name, "AdvSimdTwoRegMisc");
+    EXPECT_STREQ(Decode(op | kQ).name, "AdvSimdTwoRegMisc");
+    EXPECT_STREQ(Decode(op | kDouble | kQ).name, "AdvSimdTwoRegMisc");
+    EXPECT_STREQ(Decode(op | kDouble).name, "Undefined");
+  }
+}
+
 TEST(Arm64DecoderTest, InstructionSynchronizationBarrier) {
   for (uint32_t imm = 0; imm < 16; ++imm) {
     EXPECT_STREQ(Decode(0xd50330df | (imm << 8)).name, "Isb") << imm;
