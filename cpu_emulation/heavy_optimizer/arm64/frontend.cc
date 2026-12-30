@@ -7094,8 +7094,8 @@ void HeavyOptimizerFrontend::AdvSimdThreeSameLowering(const Decoder::AdvSimdThre
           break;
       }
       if (strict) {
-        GenRaw<x86_64::PcmpeqdXRegXReg>(src.machine_reg(), src.machine_reg());
-        GenRaw<x86_64::PxorXRegXReg>(dst.machine_reg(), src.machine_reg());
+        FpRegister ones = AllocOnesSimdReg();
+        GenRaw<x86_64::PxorXRegXReg>(dst.machine_reg(), ones.machine_reg());
       }
       SetVRegFull(args.rd, dst, args.q);
       return;

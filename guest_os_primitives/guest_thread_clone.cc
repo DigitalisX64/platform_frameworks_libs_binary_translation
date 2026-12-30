@@ -26,6 +26,11 @@
 // endregion
 
 #include <cstring>  // strerror
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include <optional>
+#endif
+// endregion
 
 #include "berberis/base/checks.h"
 #include "berberis/base/tracing.h"
@@ -177,7 +182,13 @@ pid_t CloneGuestThread(GuestThread* thread,
     // A vfork parent cannot release locks until the child exits or execs.
     // Holding them that long could block other threads the child depends on.
     const bool snapshot = !(flags & CLONE_VFORK);
-    if (snapshot) BeforeGuestFork();
+    // Keep signals blocked across the child's thread-table reset so a signal
+    // arriving after AfterGuestFork cannot observe the parent's TID map.
+    std::optional<ScopedSignalBlocker> signal_blocker;
+    if (snapshot) {
+      signal_blocker.emplace();
+      BeforeGuestFork();
+    }
 #endif
     // endregion
     long pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);

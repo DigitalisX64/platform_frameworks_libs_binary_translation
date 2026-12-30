@@ -52,10 +52,10 @@ class CodePool {
         detached_size_{0},
         // region digitalis
         owner_pid_{getpid()} {};
-        // endregion
 
-  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   std::mutex& MutexForFork() { return mutex_; }
+#endif
   // endregion
 
   // Not copyable or movable

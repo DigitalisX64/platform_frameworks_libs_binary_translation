@@ -182,6 +182,7 @@ class TranslationCache {
   }
 
   // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   // Ordinary cache operations acquire the cache before the address map.
   // GetHostCodePtr and SetStop can also take the map lock on its own.
   void lock() {
@@ -196,6 +197,7 @@ class TranslationCache {
 
   void DiscardUnfinishedAfterFork();
   std::mutex& AddressMapMutexForTesting() { return address_map_.MutexForFork(); }
+#endif
   // endregion
 
   void PreZygoteForkUnsafe() {

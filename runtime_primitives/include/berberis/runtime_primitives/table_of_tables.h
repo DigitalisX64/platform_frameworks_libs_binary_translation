@@ -109,7 +109,9 @@ class TableOfTables {
   }
 
   // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   std::mutex& MutexForFork() { return mutex_; }
+#endif
   // endregion
 
  private:

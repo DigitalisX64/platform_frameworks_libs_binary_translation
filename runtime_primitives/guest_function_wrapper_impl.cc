@@ -97,7 +97,9 @@ class WrapperCache {
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
       res.first->second = AsHostCode(pool->Add(mc));
 #else
+      // endregion
       res.first->second = AsHostCode(GetFunctionWrapperCodePoolInstance()->Add(mc));
+      // region digitalis
 #endif
       // endregion
     }
