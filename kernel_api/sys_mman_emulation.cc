@@ -21,11 +21,12 @@
 #include <cerrno>
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include <elf.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <elf.h>
-#include <unistd.h>
+#include <limits>
 #endif
 // endregion
 
@@ -58,6 +59,70 @@ void UpdateGuestProt(int guest_prot, void* addr, size_t length) {
   }
 }
 
+// region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// Keep execution disabled during a destructive syscall. A failed change
+// must restore the previous guest permissions, including mixed ranges.
+template <typename Operation>
+int ChangeGuestProtection(void* addr, size_t length, int prot, Operation op) {
+  if (prot & PROT_EXEC) {
+    int result = op();
+    if (result == 0) {
+      UpdateGuestProt(prot, addr, length);
+    }
+    return result;
+  }
+
+  GuestAddr start = ToGuestAddr(addr);
+  size_t rounded;
+  if (!length || !IsAlignedPageSize(start) || AlignUpPageSizeOverflow(length, &rounded) ||
+      start > std::numeric_limits<GuestAddr>::max() - rounded) {
+    return op();
+  }
+  auto* shadow = GuestMapShadow::GetInstance();
+  BitValue previous = shadow->GetExecutable(start, length);
+  if (previous == kBitUnset) {
+    return op();
+  }
+
+  // Uniform mappings need no backup. Use anonymous memory for mixed
+  // permissions so rollback never depends on the guest's allocator.
+  size_t pages = rounded / kPageSize;
+  uint8_t* saved = nullptr;
+  if (previous == kBitMixed) {
+    saved = static_cast<uint8_t*>(
+        mmap(nullptr, pages, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (saved == MAP_FAILED) {
+      return -1;
+    }
+    for (size_t i = 0; i < pages; ++i) {
+      saved[i] = shadow->IsExecutable(start + i * kPageSize, kPageSize);
+    }
+  }
+
+  shadow->ClearExecutable(start, length);
+  int result = op();
+  int error = errno;
+  if (result != 0) {
+    if (previous == kBitSet) {
+      shadow->SetExecutable(start, length);
+    } else {
+      for (size_t i = 0; i < pages; ++i) {
+        if (saved[i]) {
+          shadow->SetExecutable(start + i * kPageSize, kPageSize);
+        }
+      }
+    }
+  }
+  if (saved) {
+    munmap(saved, pages);
+  }
+  errno = error;
+  return result;
+}
+#endif
+// endregion
+
 }  // namespace
 
 // ATTENTION: the order of mmap/mprotect/munmap and SetExecutable/ClearExecutable is essential!
@@ -70,6 +135,7 @@ void UpdateGuestProt(int guest_prot, void* addr, size_t length) {
 void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64_t offset) {
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  ScopedGuestMappingChange change(addr, (flags & MAP_FIXED) ? length : 0);
   if ((flags & (MAP_FIXED | kMmapFixedNoReplace)) && IntersectsCodeWindow(addr, length)) {
     errno = (flags & kMmapFixedNoReplace) ? EEXIST : EACCES;
     return MAP_FAILED;
@@ -77,6 +143,17 @@ void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64
 #endif
   // endregion
   void* result = mmap64(addr, length, ToHostProt(prot), flags, fd, offset);
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // NOREPLACE alone is atomic on supporting kernels. Older kernels can
+  // treat the requested address as a hint and return a different mapping.
+  if ((flags & kMmapFixedNoReplace) && result != MAP_FAILED && result != addr) {
+    munmap(result, length);
+    errno = EEXIST;
+    return MAP_FAILED;
+  }
+#endif
+  // endregion
   if (result != MAP_FAILED) {
     UpdateGuestProt(prot, result, length);
   }
@@ -193,19 +270,25 @@ void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64
 int MunmapForGuest(void* addr, size_t length) {
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  ScopedGuestMappingChange change(addr, length);
   if (IntersectsCodeWindow(addr, length)) {
     errno = EACCES;
     return -1;
   }
-#endif
+  return ChangeGuestProtection(addr, length, 0, [=] { return munmap(addr, length); });
+#else
   // endregion
   GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(addr), length);
   return munmap(addr, length);
+  // region digitalis
+#endif
+  // endregion
 }
 
 int MprotectForGuest(void* addr, size_t length, int prot) {
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  ScopedGuestMappingChange change(addr, length);
   if (IntersectsCodeWindow(addr, length)) {
     errno = EACCES;
     return -1;
@@ -223,13 +306,24 @@ int MprotectForGuest(void* addr, size_t length, int prot) {
     return -1;
   }
 
+  // region digitalis
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  return ChangeGuestProtection(
+      addr, length, prot, [=] { return mprotect(addr, length, ToHostProt(prot)); });
+#else
+  // endregion
   UpdateGuestProt(prot, addr, length);
   return mprotect(addr, length, ToHostProt(prot));
+  // region digitalis
+#endif
+  // endregion
 }
 
 void* MremapForGuest(void* old_addr, size_t old_size, size_t new_size, int flags, void* new_addr) {
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  ScopedGuestMappingChange source(old_addr, old_size == 0 ? kPageSize : old_size);
+  ScopedGuestMappingChange destination(new_addr, (flags & MREMAP_FIXED) ? new_size : 0);
   // old_size == 0 can clone a shareable mapping, so still check its source page.
   if (IntersectsCodeWindow(old_addr, old_size == 0 ? kPageSize : old_size) ||
       ((flags & MREMAP_FIXED) && IntersectsCodeWindow(new_addr, new_size))) {

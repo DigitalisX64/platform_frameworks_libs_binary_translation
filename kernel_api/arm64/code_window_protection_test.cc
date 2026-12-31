@@ -16,6 +16,8 @@
 
 #include "gtest/gtest.h"
 
+#include <unistd.h>
+
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -24,6 +26,7 @@
 #include <thread>
 
 #include "berberis/base/mmap.h"
+#include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/kernel_api/sys_mman_emulation.h"
 
 namespace berberis {
@@ -41,6 +44,13 @@ class CodeWindowProtection : public testing::Test {
     if (code_ != MAP_FAILED) {
       MunmapOrDie(code_, kPageSize);
     }
+  }
+  void* BeforeCode() const {
+    auto addr = reinterpret_cast<uintptr_t>(code_);
+    do {
+      addr -= kPageSize;
+    } while (IntersectsCodeWindow(reinterpret_cast<void*>(addr), kPageSize));
+    return reinterpret_cast<void*>(addr);
   }
   void CheckValue() { EXPECT_EQ(*static_cast<uint64_t*>(code_), kValue); }
   static constexpr uint64_t kValue = 0x123456789abcdef0;
@@ -64,7 +74,7 @@ TEST_F(CodeWindowProtection, RejectsFixedReplacementAndUnmapBeforeChangingData) 
 }
 
 TEST_F(CodeWindowProtection, GuestAllocatorRetriesAfterNoReplaceCollision) {
-  void* available = reinterpret_cast<void*>(0x903fe000);
+  void* available = BeforeCode();
   void* guest = MAP_FAILED;
   for (void* candidate : {code_, available}) {
     guest = MmapForGuest(candidate,
@@ -133,7 +143,7 @@ TEST_F(CodeWindowProtection, ProtectsUnusedAndReleasedReservations) {
 }
 
 TEST_F(CodeWindowProtection, ChecksPageRoundingAndOverflow) {
-  void* before_owned_range = reinterpret_cast<void*>(0x903ff000);
+  void* before_owned_range = BeforeCode();
   EXPECT_FALSE(IntersectsCodeWindow(before_owned_range, kPageSize));
   EXPECT_TRUE(IntersectsCodeWindow(before_owned_range, kPageSize + 1));
   EXPECT_EQ(MunmapForGuest(before_owned_range, kPageSize + 1), -1);
@@ -163,13 +173,14 @@ TEST_F(CodeWindowProtection, AllowsExistingMappingsAndOrdinaryGuestOperations) {
 }
 
 TEST_F(CodeWindowProtection, AllowsMovingGrowthPastTheReservationBoundary) {
-  void* guest = MmapForGuest(reinterpret_cast<void*>(0x903ff000),
+  void* available = BeforeCode();
+  void* guest = MmapForGuest(available,
                              kPageSize,
                              PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS | kMmapFixedNoReplace,
                              -1,
                              0);
-  ASSERT_EQ(guest, reinterpret_cast<void*>(0x903ff000));
+  ASSERT_EQ(guest, available);
   *static_cast<uint64_t*>(guest) = 99;
   // Compare the retry error with the same request sent directly to the kernel.
   EXPECT_EQ(mremap(guest, kPageSize, 2 * kPageSize, 0), MAP_FAILED);
@@ -186,6 +197,89 @@ TEST_F(CodeWindowProtection, AllowsMovingGrowthPastTheReservationBoundary) {
   EXPECT_FALSE(IntersectsCodeWindow(grown, 2 * kPageSize));
   EXPECT_EQ(*static_cast<uint64_t*>(grown), 99u);
   EXPECT_EQ(MunmapForGuest(grown, 2 * kPageSize), 0);
+  CheckValue();
+}
+
+TEST_F(CodeWindowProtection, ProtectsLowPagesAfterHighWindowExhaustion) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto run = [] {
+    constexpr uintptr_t kSplit = uintptr_t{1} << 31;
+    constexpr size_t kSize = 4 * 1024 * 1024;
+    void* low = MAP_FAILED;
+    for (size_t i = 0; i <= kSplit / kSize; ++i) {
+      low = MmapImpl({.size = kSize, .prot = PROT_NONE, .berberis_flags = kMmapBerberisCode32Bit});
+      if (low == MAP_FAILED) {
+        _exit(1);
+      }
+      if (reinterpret_cast<uintptr_t>(low) < kSplit) {
+        break;
+      }
+    }
+    if (reinterpret_cast<uintptr_t>(low) + kSize > kSplit) {
+      _exit(2);
+    }
+    auto* last = static_cast<uint8_t*>(low) + kSize - kPageSize;
+    if (MunmapForGuest(last, kPageSize) != -1 || errno != EACCES) {
+      _exit(3);
+    }
+    if (MprotectForGuest(low, kPageSize, PROT_READ) != -1 || errno != EACCES) {
+      _exit(4);
+    }
+    if (MmapForGuest(low, kSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) !=
+            MAP_FAILED ||
+        errno != EACCES) {
+      _exit(5);
+    }
+    MunmapOrDie(low, kSize);
+    _exit(IntersectsCodeWindow(last, kPageSize) ? 0 : 6);
+  };
+  ASSERT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(CodeWindowProtection, FailedChangesPreserveGuestExecutableBits) {
+  void* guest = MmapForGuest(nullptr,
+                             2 * kPageSize,
+                             PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
+                             -1,
+                             0);
+  ASSERT_NE(guest, MAP_FAILED);
+  auto* shadow = GuestMapShadow::GetInstance();
+  auto start = ToGuestAddr(guest);
+  // Opposite growth directions are invalid even for a valid mapping.
+  constexpr int invalid = PROT_GROWSUP | PROT_GROWSDOWN;
+  EXPECT_EQ(MprotectForGuest(guest, kPageSize, PROT_EXEC | invalid), -1);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(shadow->GetExecutable(start, 2 * kPageSize), kBitUnset);
+
+  ASSERT_EQ(MprotectForGuest(guest, kPageSize, PROT_READ | PROT_EXEC), 0);
+  EXPECT_EQ(MprotectForGuest(guest, 2 * kPageSize, invalid), -1);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(MunmapForGuest(static_cast<char*>(guest) + 1, kPageSize), -1);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(shadow->GetExecutable(start, kPageSize), kBitSet);
+  EXPECT_EQ(shadow->GetExecutable(start + kPageSize, kPageSize), kBitUnset);
+  EXPECT_EQ(MunmapForGuest(guest, 2 * kPageSize), 0);
+}
+
+TEST_F(CodeWindowProtection, RejectedCrossPageRequestsLeaveShadowUnchanged) {
+  void* before = BeforeCode();
+  void* guest = MmapForGuest(before,
+                             kPageSize,
+                             PROT_READ | PROT_EXEC,
+                             MAP_PRIVATE | MAP_ANONYMOUS | kMmapFixedNoReplace,
+                             -1,
+                             0);
+  ASSERT_EQ(guest, before);
+  auto* shadow = GuestMapShadow::GetInstance();
+  auto start = ToGuestAddr(guest);
+  EXPECT_EQ(MunmapForGuest(guest, 2 * kPageSize), -1);
+  EXPECT_EQ(errno, EACCES);
+  EXPECT_EQ(MprotectForGuest(guest, 2 * kPageSize, PROT_EXEC), -1);
+  EXPECT_EQ(errno, EACCES);
+  EXPECT_EQ(shadow->GetExecutable(start, kPageSize), kBitSet);
+  EXPECT_EQ(shadow->GetExecutable(start + kPageSize, kPageSize), kBitUnset);
+  EXPECT_EQ(MunmapForGuest(guest, kPageSize), 0);
   CheckValue();
 }
 

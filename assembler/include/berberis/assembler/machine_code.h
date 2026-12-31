@@ -99,10 +99,22 @@ class MachineCode {
     relocations_.push_back(Relocation{dst, type, pc, data});
   }
 
+  // region digitalis
+  // The code pool can supply a window-local alias once the final PC is known.
+  using Disp32Resolver = intptr_t (*)(intptr_t target);
+  // endregion
+
   // Install to executable memory.
   template <typename ExecRegionType>
-  void Install(ExecRegionType* exec, const uint8_t* code, RecoveryMap* recovery_map) {
-    PerformRelocations(code, recovery_map);
+  // region digitalis
+  // void Install(ExecRegionType* exec, const uint8_t* code, RecoveryMap* recovery_map) {
+  //   PerformRelocations(code, recovery_map);
+  void Install(ExecRegionType* exec,
+               const uint8_t* code,
+               RecoveryMap* recovery_map,
+               Disp32Resolver resolve = nullptr) {
+    PerformRelocations(code, recovery_map, resolve);
+    // endregion
     exec->Write(code, AddrAs<uint8_t>(0), code_.size());
 #if defined(__riscv)
     __riscv_flush_icache((void*)code, (void*)(code + code_.size()), 0);
@@ -132,7 +144,12 @@ class MachineCode {
   uint32_t Grow(uint32_t count);
 
   // Relocate the code, in assumption it is to be installed at address 'code'.
-  void PerformRelocations(const uint8_t* code, RecoveryMap* recovery_map);
+  // region digitalis
+  // void PerformRelocations(const uint8_t* code, RecoveryMap* recovery_map);
+  void PerformRelocations(const uint8_t* code,
+                          RecoveryMap* recovery_map,
+                          Disp32Resolver resolve = nullptr);
+  // endregion
 
   Arena arena_;
   ArenaVector<uint8_t> code_;

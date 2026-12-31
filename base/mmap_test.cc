@@ -27,6 +27,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <array>
@@ -122,38 +123,45 @@ TEST_F(MmapCode32Test, RejectsInvalidSizesAndNativeLowAddressFlag) {
   EXPECT_EQ(errno, EINVAL);
 }
 
-TEST_F(MmapCode32Test, ExhaustionIsIsolatedAndRetriesNeedNoSyscalls) {
+TEST_F(MmapCode32Test, ExhaustedRetriesSkipMmapAndOpen) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   auto run = [] {
-    constexpr size_t kSize = 4 * 1024 * 1024;
+    // Fill both windows in a few calls so their retry intervals overlap.
+    constexpr size_t kSize = 64 * 1024 * 1024;
+    constexpr size_t kMaxMappings = kEnd / kSize;
     size_t count = 0;
-    while (count <= 512) {
+    bool reached_low = false;
+    while (count <= kMaxMappings) {
       void* mapping =
           MmapImpl({.size = kSize, .prot = PROT_NONE, .berberis_flags = kMmapBerberisCode32Bit});
       if (mapping == MAP_FAILED) {
         break;
       }
       uintptr_t start = bit_cast<uintptr_t>(mapping);
-      if (start < kBegin || start + kSize > kEnd - kPageSize) {
+      if (start < 0x10000 || start + kSize > kEnd - kPageSize ||
+          (start < kBegin && start + kSize > kBegin)) {
         _exit(1);
       }
+      reached_low |= start < kBegin;
       ++count;
     }
-    if (count == 0 || count > 512 || errno != ENOMEM) {
+    if (!reached_low || count > kMaxMappings || errno != ENOMEM) {
       _exit(2);
     }
-    // If an exhausted retry performs any mapping or procfs open, its error
-    // changes to EPERM. The code-window allocator must retain ENOMEM instead.
+    // Both windows report ENOMEM on failure. Trap attempts directly so that
+    // the allocator cannot mask a redundant mmap or open during backoff.
+    struct sigaction action{};
+    action.sa_handler = [](int) { _exit(5); };
     sock_filter filters[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mmap, 3, 0),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 2, 0),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_open, 1, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
     };
     sock_fprog program = {static_cast<unsigned short>(std::size(filters)), filters};
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+    if (sigaction(SIGSYS, &action, nullptr) || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
         prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) {
       _exit(3);
     }
@@ -168,6 +176,110 @@ TEST_F(MmapCode32Test, ExhaustionIsIsolatedAndRetriesNeedNoSyscalls) {
   void* mapping = Allocate(kPageSize);
   ASSERT_NE(mapping, MAP_FAILED);
   MunmapOrDie(mapping, kPageSize);
+}
+
+TEST_F(MmapCode32Test, BoundsProbesWhenMapsAreUnavailable) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto run = [](uint32_t blocked_syscall) {
+    // Model unavailable maps and two occupied windows. Count attempted
+    // mappings in the child without depending on wall-clock timing.
+    static volatile sig_atomic_t probes = 0;
+    struct sigaction action{};
+    action.sa_flags = SA_SIGINFO;
+    action.sa_sigaction = [](int, siginfo_t*, void* context) {
+      probes = probes + 1;
+      if (probes > 2 * (1 + 64)) {
+        _exit(1);
+      }
+      static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RAX] = -EEXIST;
+    };
+    sock_filter filters[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mmap, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, blocked_syscall, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    sock_fprog program = {static_cast<unsigned short>(std::size(filters)), filters};
+    if (sigaction(SIGSYS, &action, nullptr) || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) {
+      _exit(2);
+    }
+    void* addr = Allocate(kPageSize);
+    _exit(addr == MAP_FAILED && errno == ENOMEM && probes >= 2 ? 0 : 3);
+  };
+  ASSERT_EXIT(run(SYS_openat), ::testing::ExitedWithCode(0), "");
+  ASSERT_EXIT(run(SYS_read), ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(MmapCode32Test, ThrottlesOnlyTheExhaustedWindowAndRequestSize) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto run = [] {
+    constexpr size_t kSize = 4 * 1024 * 1024;
+    // Make a hole we can reopen immediately after falling back to low memory.
+    void* held = MAP_FAILED;
+    for (uintptr_t addr = kBegin; addr < kEnd - 2 * kSize; addr += 2 * kSize) {
+      held = mmap(bit_cast<void*>(addr),
+                  2 * kSize,
+                  PROT_NONE,
+                  MAP_ANONYMOUS | MAP_PRIVATE | kMmapFixedNoReplace,
+                  -1,
+                  0);
+      if (held != MAP_FAILED) {
+        break;
+      }
+    }
+    if (held == MAP_FAILED) {
+      _exit(1);
+    }
+    auto claim = [](size_t size) {
+      return bit_cast<uintptr_t>(
+          MmapImpl({.size = size, .prot = PROT_NONE, .berberis_flags = kMmapBerberisCode32Bit}));
+    };
+    for (size_t n = 0; claim(kSize) >= kBegin; ++n) {
+      if (n >= kBegin / kSize) {
+        _exit(2);
+      }
+    }
+    if (munmap(held, 2 * kSize) || claim(kSize) >= kBegin) {
+      _exit(3);
+    }
+    uintptr_t small = claim(kPageSize);
+    if (small < kBegin || small >= kEnd || claim(kSize) >= kBegin) {
+      _exit(4);
+    }
+    sleep(1);
+    uintptr_t recovered = claim(kSize);
+    _exit(recovered >= kBegin && recovered < kEnd ? 0 : 5);
+  };
+  ASSERT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(MmapCode32Test, SkipsOnlyPendingGuestRangesWithoutCachingThem) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto run = [] {
+    {
+      ScopedGuestMappingChange pending(bit_cast<void*>(kBegin), kEnd - kBegin);
+      if (bit_cast<uintptr_t>(Allocate(kPageSize)) >= kBegin) {
+        _exit(1);
+      }
+      // Even an unlocked list must not leave stale stack pointers in a child.
+      pid_t child = fork();
+      if (child == 0) {
+        auto addr = bit_cast<uintptr_t>(Allocate(kPageSize));
+        _exit(addr >= kBegin && addr < kEnd ? 0 : 2);
+      }
+      int status;
+      if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+          WEXITSTATUS(status) != 0) {
+        _exit(3);
+      }
+    }
+    auto addr = bit_cast<uintptr_t>(Allocate(kPageSize));
+    _exit(addr >= kBegin && addr < kEnd ? 0 : 4);
+  };
+  ASSERT_EXIT(run(), ::testing::ExitedWithCode(0), "");
 }
 
 TEST_F(MmapCode32Test, ConcurrentAllocationsAreDistinct) {
@@ -202,6 +314,9 @@ int RawForkWithMallocDisabled(bool scan_maps, void* original) {
     while (!start.load(std::memory_order_acquire)) {
       std::this_thread::yield();
     }
+    // The child must be able to take over a lock held by a vanished thread.
+    ScopedGuestMappingChange pending(nullptr, uintptr_t{1} << 32);
+    ScopedCodeWindowLock lock;
     malloc_disable();
     locked.store(true, std::memory_order_release);
     char value;
@@ -239,6 +354,13 @@ int RawForkWithMallocDisabled(bool scan_maps, void* original) {
       }
       fclose(maps);
       _exit(4);
+    }
+    // Force a collision at the next cursor so the child also reads the map.
+    void* next = static_cast<char*>(original) + kPageSize;
+    void* blocker =
+        mmap(next, kPageSize, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | kMmapFixedNoReplace, -1, 0);
+    if (blocker != next && (blocker != MAP_FAILED || errno != EEXIST)) {
+      _exit(6);
     }
     void* mapping = MmapImpl({.size = kPageSize, .berberis_flags = kMmapBerberisCode32Bit});
     if (mapping == MAP_FAILED || mapping == original || *static_cast<uint64_t*>(original) != 42) {

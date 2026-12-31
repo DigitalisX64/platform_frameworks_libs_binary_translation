@@ -19,11 +19,15 @@
 #include <sys/mman.h>
 
 // region digitalis
+#include <fcntl.h>
+#include <sched.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <limits>
 // endregion
 #include <atomic>
@@ -39,6 +43,9 @@
 
 #include "berberis/base/bit_util.h"
 #include "berberis/base/checks.h"
+// region digitalis
+#include "berberis/base/fd.h"
+// endregion
 
 namespace berberis {
 
@@ -136,156 +143,264 @@ void* TryMmap32Bit(MmapImplArgs args) {
 #if defined(__x86_64__)
 namespace {
 
-// Reservations are established before translated guest threads can fork. The
-// ownership ranges remain immutable; only lock-free allocation cursors change.
+// Only the placement lock may access the stack-backed guest range list.
+std::atomic<pid_t> g_mapping_owner{0};
+ScopedGuestMappingChange* g_guest_changes = nullptr;
+pid_t g_changes_pid = 0;
+
+// Skip occupied VMAs after a collision. Read only the address prefix of each
+// line, without stdio or malloc locks that a raw fork child could inherit.
+// The map is only a hint: every actual claim uses MAP_FIXED_NOREPLACE.
+class MappedRanges {
+ public:
+  MappedRanges() : fd_(syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC, 0)) {
+    if (fd_ >= 0) {
+      TagHostOwnedFdUnsafe(fd_);
+    }
+  }
+  MappedRanges(const MappedRanges&) = delete;
+  MappedRanges& operator=(const MappedRanges&) = delete;
+  ~MappedRanges() {
+    if (fd_ >= 0) {
+      CloseHostOwnedFdUnsafe(fd_);
+    }
+  }
+
+  enum class Result { kRange, kEnd, kError };
+
+  Result Next(uintptr_t* begin, uintptr_t* end) {
+    // Two hexadecimal addresses, a hyphen and a space.
+    char prefix[4 * sizeof(uintptr_t) + 2];
+    size_t length = 0;
+    while (fd_ >= 0) {
+      if (pos_ == size_) {
+        ssize_t result;
+        do {
+          result = syscall(SYS_read, fd_, buffer_, sizeof(buffer_));
+        } while (result < 0 && errno == EINTR);
+        if (result <= 0) {
+          return result == 0 && length == 0 ? Result::kEnd : Result::kError;
+        }
+        pos_ = 0;
+        size_ = result;
+      }
+      char ch = buffer_[pos_++];
+      if (ch == '\n') {
+        const char* limit = prefix + length;
+        auto first = std::from_chars(prefix, limit, *begin, 16);
+        if (first.ec != std::errc{} || first.ptr == limit || *first.ptr != '-') {
+          return Result::kError;
+        }
+        auto last = std::from_chars(first.ptr + 1, limit, *end, 16);
+        return last.ec == std::errc{} && last.ptr != limit && *last.ptr == ' ' && *begin < *end
+                   ? Result::kRange
+                   : Result::kError;
+      }
+      if (length < sizeof(prefix)) {
+        prefix[length++] = ch;
+      }
+    }
+    return Result::kError;
+  }
+
+ private:
+  int fd_;
+  char buffer_[4096];
+  size_t pos_ = 0;
+  size_t size_ = 0;
+};
+
 class CodeWindow {
  public:
-  static constexpr uintptr_t kBegin = uintptr_t{1} << 31;
+  static constexpr uintptr_t kSplit = uintptr_t{1} << 31;
   static constexpr uintptr_t kEnd = uintptr_t{1} << 32;
-  static constexpr size_t kChunkSize = 64 * 1024 * 1024;
-  // Subdivide occupied chunks down to the normal anonymous code-region size.
-  static constexpr size_t kMinChunkSize = 4 * 1024 * 1024;
-  static constexpr size_t kMaxRanges = (kEnd - kBegin) / kMinChunkSize;
 
   CodeWindow() {
     uint64_t random;
-    size_t received = 0;
-    while (received < sizeof(random)) {
-      ssize_t n = syscall(
-          SYS_getrandom, reinterpret_cast<char*>(&random) + received, sizeof(random) - received, 0);
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
-      if (n <= 0) {
-        error_ = n < 0 ? errno : EIO;
-        return;
-      }
-      received += n;
-    }
-
-    for (uintptr_t begin = kBegin; begin < kEnd - kPageSize; begin += kChunkSize) {
-      Reserve(begin, std::min(begin + kChunkSize, kEnd - kPageSize));
-    }
-    if (range_count_ == 0) {
-      return;
-    }
-
-    // Randomize the first page without discarding the preceding capacity.
-    size_t first = (random >> 32) % range_count_;
-    const Range& range = ranges_[first];
-    size_t headroom = std::min(range.end - range.begin, uintptr_t{kMinChunkSize});
-    size_t pages = (range.end - range.begin - headroom) / kPageSize + 1;
-    uintptr_t pivot = range.begin + (static_cast<uint32_t>(random) % pages) * kPageSize;
-    AddAllocationRange(pivot, range.end);
-    for (size_t i = 1; i < range_count_; ++i) {
-      const Range& next = ranges_[(first + i) % range_count_];
-      AddAllocationRange(next.begin, next.end);
-    }
-    if (pivot != range.begin) {
-      AddAllocationRange(range.begin, pivot);
+    ssize_t n;
+    do {
+      n = syscall(SYS_getrandom, &random, sizeof(random), 0);
+    } while (n < 0 && errno == EINTR);
+    if (n == sizeof(random)) {
+      high_.cursor = kSplit + AlignDownPageSize((random >> 32) % kSplit);
+      low_.cursor = kMin + AlignDownPageSize((random & 0xffff'ffff) % (kSplit - kMin));
     }
   }
 
   void* Allocate(size_t size) {
-    for (size_t i = 0; i < count_; ++i) {
-      uintptr_t next = cursors_[i].load(std::memory_order_relaxed);
-      while (size <= ends_[i] - next) {
-        if (cursors_[i].compare_exchange_weak(next, next + size, std::memory_order_relaxed)) {
-          return bit_cast<void*>(next);
-        }
-      }
+    if (void* address = Find(high_, size)) {
+      return address;
     }
-    errno = error_;
+    if (void* address = Find(low_, size)) {
+      return address;
+    }
+    errno = ENOMEM;
     return MAP_FAILED;
   }
 
   bool Intersects(uintptr_t begin, size_t size) const {
-    if (size == 0 || begin >= kEnd) {
+    if (!size || begin >= kEnd) {
       return false;
     }
-    uintptr_t end = RangeEnd(begin, size);
-    if (end <= kBegin) {
-      return false;
+    size_t rounded;
+    if (AlignUpPageSizeOverflow(size, &rounded)) {
+      rounded = kEnd;
     }
-    for (size_t i = 0; i < range_count_; ++i) {
-      if (begin < ranges_[i].end && ranges_[i].begin < end) {
-        return true;
-      }
-    }
-    return false;
+    uintptr_t end = begin + std::min(rounded, kEnd - begin);
+    return CheckPages(AlignDownPageSize(begin), AlignUpPageSize(end), false);
   }
 
   bool Contains(uintptr_t begin, size_t size) const {
-    if (size == 0 || begin < kBegin || begin >= kEnd || !IsAlignedPageSize(begin)) {
-      return false;
-    }
-    uintptr_t end = RangeEnd(begin, size);
-    for (size_t i = 0; i < range_count_; ++i) {
-      if (ranges_[i].begin <= begin && end <= ranges_[i].end) {
-        return true;
-      }
-    }
-    return false;
+    return size && begin >= kMin && begin < kEnd && size <= kEnd - begin &&
+           IsAlignedPageSize(begin) && CheckPages(begin, AlignUpPageSize(begin + size), true);
   }
 
  private:
-  struct Range {
+  static constexpr uintptr_t kMin = 0x10000;
+  // x86-64 Linux uses 4 KiB pages. Keep one bit per page so ELF subranges
+  // and even single-page allocations have exact protection boundaries.
+  static constexpr size_t kPage = 4096;
+  static constexpr size_t kWordSize = kPage * 64;
+
+  static uint64_t Mask(uintptr_t begin, uintptr_t end) {
+    return (~uint64_t{0} << ((begin % kWordSize) / kPage)) &
+           (~uint64_t{0} >> (63 - ((end - 1) % kWordSize) / kPage));
+  }
+
+  bool CheckPages(uintptr_t begin, uintptr_t end, bool all) const {
+    while (begin < end) {
+      uintptr_t next = std::min(AlignDown(begin, kWordSize) + kWordSize, end);
+      uint64_t mask = Mask(begin, next);
+      uint64_t bits = owned_[begin / kWordSize].load(std::memory_order_acquire) & mask;
+      if (all ? bits != mask : bits != 0) {
+        return !all;
+      }
+      begin = next;
+    }
+    return all;
+  }
+
+  void* Claim(uintptr_t begin, size_t size, uintptr_t& cursor) {
+    void* addr = bit_cast<void*>(begin);
+    void* result = mmap(addr,
+                        size,
+                        PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | kMmapFixedNoReplace,
+                        -1,
+                        0);
+    if (result != addr) {
+      // An older kernel may have treated addr as a hint.
+      if (result != MAP_FAILED) {
+        munmap(result, size);
+        errno = EEXIST;
+      }
+      return nullptr;
+    }
+    cursor = begin + size;
+    while (begin < cursor) {
+      uintptr_t next = std::min(AlignDown(begin, kWordSize) + kWordSize, cursor);
+      owned_[begin / kWordSize].fetch_or(Mask(begin, next), std::memory_order_release);
+      begin = next;
+    }
+    return addr;
+  }
+
+  // A failed large allocation must not suppress smaller ones. Read and
+  // update the cursor and cooldown only under the placement lock.
+  struct Window {
     uintptr_t begin;
     uintptr_t end;
+    uintptr_t cursor;
+    size_t exhausted_size = kSplit;
+    int64_t retry_at = 0;
   };
 
-  static uintptr_t RangeEnd(uintptr_t begin, size_t size) {
-    size_t rounded;
-    uintptr_t end;
-    if (AlignUpPageSizeOverflow(size, &rounded) || __builtin_add_overflow(begin, rounded, &end)) {
-      return std::numeric_limits<uintptr_t>::max();
-    }
-    return end;
+  static constexpr int64_t kSecond = 1'000'000'000;
+
+  static int64_t Now() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * kSecond + ts.tv_nsec;
   }
 
-  void Reserve(uintptr_t begin, uintptr_t end) {
-    void* reservation = mmap(bit_cast<void*>(begin),
-                             end - begin,
-                             PROT_NONE,
-                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | kMmapFixedNoReplace,
-                             -1,
-                             0);
-    if (reservation == bit_cast<void*>(begin)) {
-      if (range_count_ != 0 && ranges_[range_count_ - 1].end == begin) {
-        ranges_[range_count_ - 1].end = end;
-      } else {
-        ranges_[range_count_++] = {begin, end};
+  void* Find(Window& window, size_t size) {
+    uintptr_t begin = window.begin;
+    const uintptr_t end = window.end;
+    if (size > end - begin) {
+      return nullptr;
+    }
+
+    bool deferred = false;
+    {
+      ScopedCodeWindowLock lock;
+      if (size >= window.exhausted_size) {
+        if (Now() < window.retry_at) {
+          return nullptr;
+        }
+        window.exhausted_size = kSplit;
       }
-      return;
+      uintptr_t cursor = window.cursor;
+      if (cursor <= end - size && lock.SkipGuestChanges(cursor, cursor + size) == cursor) {
+        if (void* result = Claim(cursor, size, window.cursor)) {
+          return result;
+        }
+      }
     }
-    if (reservation == MAP_FAILED && errno != EEXIST) {
-      return;
+
+    // Read maps outside the lock. Only a successful NOREPLACE claim confers
+    // ownership, even when a gap has changed since it was read.
+    MappedRanges maps;
+    constexpr size_t kMaxProbes = 64;
+    size_t probes = 0;
+    while (begin <= end - size && probes < kMaxProbes) {
+      uintptr_t start, stop;
+      auto status = maps.Next(&start, &stop);
+      bool more = status == MappedRanges::Result::kRange;
+      uintptr_t limit = more ? std::min(start, end) : end;
+      // Spread a bounded number of probes across the unknown tail on error.
+      // A valid map retains page granularity even for unaligned gaps.
+      uintptr_t step = kPageSize;
+      if (status == MappedRanges::Result::kError) {
+        step = std::max(step, AlignDownPageSize((end - begin - size) / (kMaxProbes - probes)));
+      }
+      while (begin <= limit && size <= limit - begin && probes < kMaxProbes) {
+        ScopedCodeWindowLock lock;
+        uintptr_t next = lock.SkipGuestChanges(begin, begin + size);
+        if (next > begin) {
+          deferred = true;
+          begin = next;
+          continue;
+        }
+        ++probes;
+        if (void* result = Claim(begin, size, window.cursor)) {
+          return result;
+        }
+        if (errno != EEXIST && errno != EPERM && errno != EACCES) {
+          return nullptr;
+        }
+        begin += step;
+      }
+      if (!more || start >= end) {
+        break;
+      }
+      begin = std::max(begin, stop);
     }
-    if (reservation != MAP_FAILED) {
-      // Older kernels can ignore MAP_FIXED_NOREPLACE; never claim a misplaced map.
-      MunmapOrDie(reservation, end - begin);
+    // A pending guest operation can finish at any time. Do not treat
+    // its temporary exclusion as an exhausted window.
+    if (!deferred) {
+      ScopedCodeWindowLock lock;
+      int64_t now = Now();
+      if (now >= window.retry_at || size < window.exhausted_size) {
+        window.exhausted_size = size;
+        window.retry_at = now + kSecond;
+      }
     }
-    if (end - begin <= kMinChunkSize) {
-      return;
-    }
-    uintptr_t middle =
-        std::max(begin + kMinChunkSize, AlignDown(begin + (end - begin) / 2, kMinChunkSize));
-    Reserve(begin, middle);
-    Reserve(middle, end);
+    return nullptr;
   }
 
-  void AddAllocationRange(uintptr_t begin, uintptr_t end) {
-    cursors_[count_].store(begin, std::memory_order_relaxed);
-    ends_[count_++] = end;
-  }
-
-  static_assert(std::atomic<uintptr_t>::is_always_lock_free);
-  std::array<Range, kMaxRanges> ranges_{};
-  size_t range_count_ = 0;
-  std::array<std::atomic<uintptr_t>, kMaxRanges + 1> cursors_{};
-  std::array<uintptr_t, kMaxRanges + 1> ends_{};
-  size_t count_ = 0;
-  int error_ = ENOMEM;
+  Window high_{kSplit, kEnd - kPageSize, kSplit};
+  Window low_{kMin, kSplit, kMin};
+  std::array<std::atomic<uint64_t>, kEnd / kWordSize> owned_{};
 };
 
 CodeWindow& GetCodeWindow() {
@@ -297,8 +412,7 @@ std::atomic<bool> g_code_window_enabled{false};
 
 void* TryMmapCode32Bit(MmapImplArgs args) {
   size_t size;
-  if (AlignUpPageSizeOverflow(args.size, &size) ||
-      size > CodeWindow::kEnd - CodeWindow::kBegin - kPageSize) {
+  if (AlignUpPageSizeOverflow(args.size, &size) || size > CodeWindow::kSplit - kPageSize) {
     errno = ENOMEM;
     return MAP_FAILED;
   }
@@ -314,6 +428,77 @@ void* TryMmapCode32Bit(MmapImplArgs args) {
 
 }  // namespace
 #endif  // defined(__x86_64__)
+
+ScopedCodeWindowLock::ScopedCodeWindowLock() {
+#if defined(__x86_64__)
+  // A raw fork bypasses bionic's update of its cached process id.
+  pid_t pid = syscall(SYS_getpid);
+  for (;;) {
+    pid_t owner = g_mapping_owner.load(std::memory_order_relaxed);
+    if (owner != pid &&
+        g_mapping_owner.compare_exchange_weak(owner, pid, std::memory_order_acquire)) {
+      break;
+    }
+    sched_yield();
+  }
+  // The list contains addresses on other threads' stacks. Discard it
+  // before dereferencing anything in a fork child, even if the lock was free.
+  if (g_changes_pid != pid) {
+    g_guest_changes = nullptr;
+    g_changes_pid = pid;
+  }
+#endif
+}
+
+ScopedCodeWindowLock::~ScopedCodeWindowLock() {
+#if defined(__x86_64__)
+  g_mapping_owner.store(0, std::memory_order_release);
+#endif
+}
+
+#if defined(__x86_64__)
+uintptr_t ScopedCodeWindowLock::SkipGuestChanges(uintptr_t begin, uintptr_t end) const {
+  for (auto* change = g_guest_changes; change; change = change->next_) {
+    if (begin < change->end_ && change->begin_ < end) {
+      return change->end_;
+    }
+  }
+  return begin;
+}
+#endif
+
+ScopedGuestMappingChange::ScopedGuestMappingChange(const void* addr, size_t size) {
+#if defined(__x86_64__)
+  uintptr_t start = bit_cast<uintptr_t>(addr);
+  if (!size || start >= CodeWindow::kEnd) {
+    return;
+  }
+  begin_ = AlignDownPageSize(start);
+  end_ = AlignUpPageSize(start + std::min(size, CodeWindow::kEnd - start));
+  ScopedCodeWindowLock lock;
+  next_ = g_guest_changes;
+  g_guest_changes = this;
+#else
+  UNUSED(addr);
+  UNUSED(size);
+#endif
+}
+
+ScopedGuestMappingChange::~ScopedGuestMappingChange() {
+#if defined(__x86_64__)
+  if (!end_) {
+    return;
+  }
+  ScopedCodeWindowLock lock;
+  auto** link = &g_guest_changes;
+  while (*link && *link != this) {
+    link = &(*link)->next_;
+  }
+  if (*link) {
+    *link = next_;
+  }
+#endif
+}
 
 void EnableCodeWindow() {
 #if defined(__x86_64__)

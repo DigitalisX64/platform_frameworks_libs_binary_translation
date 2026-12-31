@@ -20,6 +20,9 @@
 #include <sys/mman.h>
 
 #include <cstddef>
+// region digitalis
+#include <cstdint>
+// endregion
 
 #include "berberis/base/bit_util.h"
 #include "berberis/base/macros.h"
@@ -64,8 +67,8 @@ inline constexpr int kMmapFixedNoReplace = 0x100000;
 enum MmapBerberisFlags {
   kMmapBerberis32Bit = 1,
   // region digitalis
-  // On x86-64, allocate from randomized, process-lifetime code reservations in
-  // [2 GiB, 4 GiB - one page). Released slices are not reused. On x86-64, addr is ignored.
+  // On x86-64, claim only the requested pages, preferring [2 GiB, 4 GiB)
+  // over the low 2 GiB. The hint is ignored. Released pages stay protected.
   // On other hosts, use the existing kMmapBerberis32Bit placement instead.
   // Zero size, fixed mappings and combining both flags return EINVAL on all hosts.
   // Data requiring signed 32-bit absolute addresses must use kMmapBerberis32Bit.
@@ -79,8 +82,39 @@ enum MmapBerberisFlags {
 // initialization before raw-clone fork children can allocate code.
 void EnableCodeWindow();
 int GetExecutableMmapFlags();
-// Page-rounded overlap with actual code-window ownership, including unused and
-// released slices. Does not initialize the window or acquire library locks.
+
+// Keep guest changes visible to the allocator while it drops its lock for
+// procfs reads, guest syscalls and translation cache invalidation.
+class ScopedGuestMappingChange {
+ public:
+  ScopedGuestMappingChange(const void* addr, size_t size);
+  ~ScopedGuestMappingChange();
+  ScopedGuestMappingChange(const ScopedGuestMappingChange&) = delete;
+  ScopedGuestMappingChange& operator=(const ScopedGuestMappingChange&) = delete;
+
+ private:
+#if defined(__x86_64__)
+  friend class ScopedCodeWindowLock;
+  uintptr_t begin_ = 0;
+  uintptr_t end_ = 0;
+  ScopedGuestMappingChange* next_ = nullptr;
+#endif
+};
+
+// Serializes placement and the list of pending guest ranges. A raw fork child
+// must not wait for a lock held by a vanished parent thread.
+class ScopedCodeWindowLock {
+ public:
+  ScopedCodeWindowLock();
+  ~ScopedCodeWindowLock();
+#if defined(__x86_64__)
+  uintptr_t SkipGuestChanges(uintptr_t begin, uintptr_t end) const;
+#endif
+  ScopedCodeWindowLock(const ScopedCodeWindowLock&) = delete;
+  ScopedCodeWindowLock& operator=(const ScopedCodeWindowLock&) = delete;
+};
+
+// Includes released pages and excludes unclaimed holes in both windows.
 bool IntersectsCodeWindow(const void* addr, size_t size);
 // endregion
 

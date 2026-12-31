@@ -17,18 +17,23 @@
 #include "gtest/gtest.h"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <tuple>
 
+#include "berberis/assembler/x86_64.h"
+#include "berberis/base/mmap.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/test_utils/scoped_guest_exec_region.h"
@@ -50,6 +55,88 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndIn
 namespace {
 
 class Arm64RuntimeTranslator : public TranslationTest {};
+
+TEST_F(Arm64RuntimeTranslator, DispatchFromLowWindowWithHighWindowOccupied) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto run = [] {
+    constexpr uintptr_t kSplit = uintptr_t{1} << 31;
+    constexpr size_t kSize = ExecRegionAnonymousFactory::kExecRegionSize;
+    const HostCodeAddr original = kEntryInterpret;
+    const HostCodeAddr original_exit = kEntryExitGeneratedCode;
+    if (!original || !original_exit || (original < kSplit) != (original_exit < kSplit)) {
+      _exit(1);
+    }
+    // Block every remaining high-window region with a single page. If the
+    // runtime started low, check that it did not bypass a usable high region.
+    const size_t probe_size = original < kSplit ? kSize : kPageSize;
+    for (uintptr_t addr = kSplit; addr + probe_size <= 2 * kSplit - kPageSize; addr += kSize / 2) {
+      void* target = reinterpret_cast<void*>(addr);
+      void* mapping = mmap(
+          target, probe_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | kMmapFixedNoReplace, -1, 0);
+      if (mapping == MAP_FAILED && errno == EEXIST) {
+        continue;
+      }
+      if (mapping != target || original < kSplit) {
+        _exit(2);
+      }
+    }
+    auto* pool = GetDefaultCodePoolInstance();
+    pool->ResetExecRegion();
+    MachineCode mc;
+    x86_64::Assembler as(&mc);
+    as.Jmp32(kEntryExitGeneratedCode);
+    as.Jcc32(x86_64::Assembler::Condition::kEqual, kEntryExitGeneratedCode);
+    as.Jmp32(kEntryInterpret);
+    as.Finalize();
+    HostCodeAddr installed = pool->Add(&mc);
+    if (!installed || installed >= kSplit || !IntersectsCodeWindow(AsHostCode(installed), 16)) {
+      _exit(3);
+    }
+    // Same-window branches go straight to the canonical entry. Cross-window
+    // branches must reach a local copy of its 14-byte indirect jump.
+    auto check = [installed](size_t next, HostCodeAddr canonical) {
+      auto* pc = static_cast<const uint8_t*>(AsHostCode(installed)) + next;
+      int32_t disp;
+      memcpy(&disp, pc - sizeof(disp), sizeof(disp));
+      intptr_t target = reinterpret_cast<intptr_t>(pc) + disp;
+      if (canonical < kSplit) {
+        return target == static_cast<intptr_t>(canonical);
+      }
+      return target > 0 && static_cast<uintptr_t>(target) < kSplit &&
+             memcmp(reinterpret_cast<void*>(target), AsHostCode(canonical), 14) == 0;
+    };
+    if (!check(5, original_exit) || !check(11, original_exit) || !check(16, original) ||
+        kEntryInterpret != original || kEntryExitGeneratedCode != original_exit) {
+      _exit(4);
+    }
+    ThreadState state{};
+    state.cpu.insn_addr = 0x1234;
+    berberis_RunGeneratedCode(&state, AsHostCode(installed));
+    if (state.cpu.insn_addr != 0x1234 || state.residence != kOutsideGeneratedCode) {
+      _exit(5);
+    }
+    // Enter the interpreter and return through the canonical stop entry.
+    // The cache must still recognize its state values.
+    static const uint32_t code[] = {0x91000400, 0xd65f03c0};  // add x0, x0, #1; ret
+    GuestAddr pc = ToGuestAddr(code);
+    ScopedGuestExecRegion guest(pc, sizeof(code));
+    state.cpu.insn_addr = pc;
+    state.cpu.x[30] = pc + sizeof(code);
+    TestingRunGeneratedCode(&state, AsHostCode(installed + 11), pc + sizeof(code));
+    if (state.cpu.x[0] != 1 || state.cpu.insn_addr != pc + sizeof(code)) {
+      _exit(6);
+    }
+    auto [success, piece, size, kind] = TryLiteTranslateAndInstallRegion(pc);
+    if (!success || !piece.code || piece.code >= kSplit || size != sizeof(code) ||
+        kind != GuestCodeEntry::Kind::kLiteTranslated) {
+      _exit(7);
+    }
+    state.cpu.insn_addr = pc;
+    TestingRunGeneratedCode(&state, AsHostCode(piece.code), pc + sizeof(code));
+    _exit(state.cpu.x[0] == 2 && state.cpu.insn_addr == pc + sizeof(code) ? 0 : 8);
+  };
+  ASSERT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+}
 
 // A region the lite translator fully handles installs a kLiteTranslated entry.
 TEST_F(Arm64RuntimeTranslator, LiteTranslateSupportedRegion) {

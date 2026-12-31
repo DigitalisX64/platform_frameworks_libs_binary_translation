@@ -78,6 +78,28 @@ uint8_t* AllocExecutableRegion() {
 
 // region digitalis
 #if defined(__x86_64__)
+TEST(CodePool, AnonymousRegionReservesEntrySpaceOnlyWithCodeWindow) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto run = [] {
+    constexpr uint32_t kSize = ExecRegionAnonymousFactory::kExecRegionSize;
+    CodePool<ExecRegionAnonymousFactory> pool;
+    if (!pool.TryResetExecRegion(kSize)) {
+      _exit(1);
+    }
+    // Detaching a region adds its full page-rounded size to the pool total.
+    size_t before = pool.GetTotalSize();
+    if (!pool.TryResetExecRegion(1)) {
+      _exit(2);
+    }
+    size_t expected = kSize;
+    if (GetExecutableMmapFlags() == kMmapBerberisCode32Bit) {
+      expected += kPageSize;
+    }
+    _exit(pool.GetTotalSize() - before == expected ? 0 : 3);
+  };
+  ASSERT_EXIT(run(), ::testing::ExitedWithCode(0), "");
+}
+
 TEST(CodePool, AllExecutablePoolsRelocateToExitTrampoline) {
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   ASSERT_EQ(GetExecutableMmapFlags(), kMmapBerberisCode32Bit);
