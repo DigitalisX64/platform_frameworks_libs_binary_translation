@@ -30,6 +30,9 @@
 #include "berberis/base/bit_util.h"
 #include "berberis/base/config_globals.h"
 #include "berberis/base/exec_region.h"
+// region digitalis
+#include "berberis/base/mmap.h"
+// endregion
 #include "berberis/base/tracing.h"
 #include "berberis/runtime_primitives/exec_region_anonymous.h"
 #include "berberis/runtime_primitives/host_code.h"
@@ -39,6 +42,15 @@
 #endif
 
 namespace berberis {
+
+// region digitalis
+#if defined(__x86_64__)
+// Reserve a cache line for the second pair of entry trampolines only when
+// a pool first reaches the other half of the 32-bit address space.
+inline constexpr size_t kWindowEntrySpace = 64;
+const uint8_t* PrepareCodeWindow(ExecRegion* region, MachineCode::Disp32Resolver* resolver);
+#endif
+// endregion
 
 // Code pool is an arena used to store fragments of generated code.
 // TODO(b/232598137): Consider freeing allocated regions.
@@ -85,6 +97,13 @@ class CodePool {
     // endregion
 
     uint32_t size = code->install_size();
+    // region digitalis
+#if defined(__x86_64__)
+    if (current_address_ == exec_.begin()) {
+      current_address_ = PrepareCodeWindow(&exec_, &resolver_);
+    }
+#endif
+    // endregion
 
     // Align region start on 64-byte cache line to facilite more stable instruction fetch
     // performance on benchmarks. Region start is always a branch target, so this also ensures
@@ -105,13 +124,22 @@ class CodePool {
       if (!TryResetExecRegion(size)) {
         return kNullHostCodeAddr;
       }
+#if defined(__x86_64__)
+      current_address_ = PrepareCodeWindow(&exec_, &resolver_);
+      if (size > static_cast<size_t>(exec_.end() - current_address_)) {
+        return kNullHostCodeAddr;
+      }
+#endif
       // endregion
     }
 
     const uint8_t* result = current_address_;
     current_address_ += size;
 
-    code->Install(&exec_, result, &recovery_map_);
+    // region digitalis
+    // code->Install(&exec_, result, &recovery_map_);
+    code->Install(&exec_, result, &recovery_map_, resolver_);
+    // endregion
 
     if (IsConfigFlagSet(kPrintCodePoolSize)) {
       TRACE("Code pool %p: new size %zu", this, GetTotalSize());
@@ -148,7 +176,15 @@ class CodePool {
   struct HasTryCreate<F, std::void_t<decltype(F::TryCreate(std::size_t{}))>> : std::true_type {};
 
   [[nodiscard]] bool TryResetExecRegion(uint32_t size = ExecRegionFactory::kExecRegionSize) {
-    const uint32_t want = std::max(size, ExecRegionFactory::kExecRegionSize);
+    size_t want = std::max(size, ExecRegionFactory::kExecRegionSize);
+#if defined(__x86_64__)
+    if constexpr (std::is_same_v<ExecRegionFactory, ExecRegionAnonymousFactory>) {
+      if (GetExecutableMmapFlags() == kMmapBerberisCode32Bit) {
+        // An unusually large first translation must fit alongside the entry pair.
+        want = std::max(want, size + kWindowEntrySpace);
+      }
+    }
+#endif
     ExecRegion fresh;
     if constexpr (HasTryCreate<ExecRegionFactory>::value) {
       fresh = ExecRegionFactory::TryCreate(want);
@@ -179,6 +215,7 @@ class CodePool {
   // The pid that owns the current exec region. A mismatch on Add() means this
   // process forked since the region was created; see the fork-safety note there.
   pid_t owner_pid_;
+  MachineCode::Disp32Resolver resolver_ = nullptr;
   // endregion
 };
 

@@ -26,17 +26,35 @@ namespace {
 constexpr uintptr_t kExistingPage = 0x90200000;
 constexpr uint64_t kValue = 0x123456789abcdef0;
 
-TEST(CodeWindowStartup, PreservesExistingDataAndReservesItsChunkNeighbors) {
+TEST(CodeWindowStartup, PreservesExistingDataAndLeavesUnusedPagesAvailable) {
   EXPECT_EQ(*reinterpret_cast<uint64_t*>(kExistingPage), kValue);
   EXPECT_FALSE(berberis::IntersectsCodeWindow(reinterpret_cast<void*>(kExistingPage), 4096));
-  EXPECT_TRUE(berberis::IntersectsCodeWindow(reinterpret_cast<void*>(0x90400000), 4096));
-  EXPECT_TRUE(berberis::IntersectsCodeWindow(reinterpret_cast<void*>(0x93fff000), 4096));
+  // A second component can still claim unused space in either window.
+  for (uintptr_t base : {0x20000000u, 0x90000000u}) {
+    void* mapping = MAP_FAILED;
+    for (uintptr_t offset = 0; offset < 0x10000000; offset += 0x400000) {
+      void* candidate = reinterpret_cast<void*>(base + offset);
+      mapping = mmap(candidate,
+                     berberis::kPageSize,
+                     PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | berberis::kMmapFixedNoReplace,
+                     -1,
+                     0);
+      if (mapping != MAP_FAILED) {
+        ASSERT_EQ(mapping, candidate);
+        break;
+      }
+    }
+    ASSERT_NE(mapping, MAP_FAILED);
+    EXPECT_FALSE(berberis::IntersectsCodeWindow(mapping, berberis::kPageSize));
+    EXPECT_EQ(munmap(mapping, berberis::kPageSize), 0);
+  }
 }
 }  // namespace
 
 int main(int argc, char** argv) {
   testing::InitGoogleTest(&argc, argv);
-  // Occupy part of one 64 MiB chunk before the production runtime reserves it.
+  // Simulate a host mapping that predates the runtime.
   void* page = mmap(reinterpret_cast<void*>(kExistingPage),
                     berberis::kPageSize,
                     PROT_READ | PROT_WRITE,

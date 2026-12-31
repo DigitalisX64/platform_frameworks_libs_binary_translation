@@ -68,13 +68,21 @@ void MachineCode::AsString(std::string* result, InstructionSize insn_size) const
   }
 }
 
-void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_map) {
+// region digitalis
+// void MachineCode::PerformRelocations(const uint8_t* code, RecoveryMap* recovery_map) {
+void MachineCode::PerformRelocations(const uint8_t* code,
+                                     RecoveryMap* recovery_map,
+                                     Disp32Resolver resolve) {
+  // endregion
   for (const auto& rel : relocations_) {
     switch (rel.type) {
       case RelocationType::RelocAbsToDisp32: {
         intptr_t start = bit_cast<intptr_t>(code);
         intptr_t pc = start + rel.pc;
-        intptr_t disp = rel.data - pc;
+        // region digitalis
+        // intptr_t disp = rel.data - pc;
+        intptr_t disp = (resolve ? resolve(rel.data) : rel.data) - pc;
+        // endregion
         CHECK(IsInRange<int32_t>(disp));
         *AddrAs<int32_t>(rel.dst) = disp;
         break;
