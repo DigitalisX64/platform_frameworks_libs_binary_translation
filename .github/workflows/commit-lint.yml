@@ -1,0 +1,91 @@
+name: Commit Lint
+
+on:
+  pull_request:
+  push:
+    branches: [android16, android17, android-latest-release]
+
+permissions:
+  contents: read
+
+jobs:
+  commit-message-length:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Verify commit message max line length (110 chars)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
+          MAX_LINE_LENGTH: "110"
+        run: |
+          set -euo pipefail
+          ZERO_SHA="0000000000000000000000000000000000000000"
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || \
+               ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --filter=blob:none origin "$PR_BASE_SHA" "$PR_HEAD_SHA"
+            fi
+            COMMITS="$(git rev-list --no-merges "${PR_BASE_SHA}..${PR_HEAD_SHA}")"
+          else
+            if [ -z "$PUSH_BEFORE_SHA" ] || [ "$PUSH_BEFORE_SHA" = "$ZERO_SHA" ]; then
+              COMMITS="$(git rev-list --no-merges -n 1 "$PUSH_AFTER_SHA")"
+            else
+              if ! git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+                git fetch --no-tags --filter=blob:none origin "$PUSH_BEFORE_SHA" 2>/dev/null || true
+              fi
+              if git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+                COMMITS="$(git rev-list --no-merges "${PUSH_BEFORE_SHA}..${PUSH_AFTER_SHA}")"
+              else
+                COMMITS="$(git rev-list --no-merges -n 1 "$PUSH_AFTER_SHA")"
+              fi
+            fi
+          fi
+
+          export COMMITS
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          max_len = int(os.environ["MAX_LINE_LENGTH"])
+          commits = [c for c in os.environ.get("COMMITS", "").splitlines() if c.strip()]
+          if not commits:
+              print("No non-merge commits to check.")
+              sys.exit(0)
+
+          failed = False
+          for sha in commits:
+              msg = subprocess.check_output(
+                  ["git", "log", "-1", "--format=%B", sha],
+                  text=True,
+                  encoding="utf-8",
+              )
+              short = sha[:12]
+              lines = msg.splitlines()
+              offending = []
+              for lineno, raw_line in enumerate(lines, start=1):
+                  line = raw_line.rstrip("\r")
+                  if len(line) > max_len:
+                      offending.append((lineno, len(line), line))
+              if offending:
+                  failed = True
+                  print(f"FAIL {short}: commit message exceeds {max_len} chars:")
+                  for lineno, length, line in offending:
+                      print(f"  line {lineno} ({length} > {max_len}): {line}")
+              else:
+                  subject = lines[0] if lines else ""
+                  print(f"PASS {short}: {subject}")
+
+          if failed:
+              sys.exit(1)
+          print(f"All {len(commits)} commit(s) comply with the {max_len}-character limit.")
+          PY
