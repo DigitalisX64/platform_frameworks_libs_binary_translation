@@ -9664,7 +9664,9 @@ class Interpreter {
   // Arm ARM FPRecipEstimate / FPRSqrtEstimate for N = 32 or 64 bits (8-bit estimates;
   // round-to-nearest overflow; no FPCR.FZ flushing). Raises IOC/DZC/OFC like the pseudocode;
   // a NaN operand goes through FPProcessNaN (IOC for a signalling NaN, FPCR.DN).
-  uint64_t FpEstimate(uint64_t op, unsigned n, bool rsqrt) {
+  // Keep the inner rsqrt search loop from drifting across a 64-byte boundary
+  // when unrelated link-layout changes move FpEstimate.
+  __attribute__((aligned(64))) uint64_t FpEstimate(uint64_t op, unsigned n, bool rsqrt) {
     constexpr uint64_t kFrac52 = (uint64_t{1} << 52) - 1;
     const unsigned fb = n == 32 ? 23 : 52;
     const int64_t emax = n == 32 ? 0xff : 0x7ff;

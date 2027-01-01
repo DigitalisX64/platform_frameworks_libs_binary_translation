@@ -1277,19 +1277,27 @@
     NonRaisingSimdScope non_raising(this);
     // apply TBI mask before using base as memory operand.
     base = ApplyTbi(base);
+    auto make_recovery = [&]() {
+      auto* label = as_.MakeLabel();
+      AddRecoveryExit(label);
+      return label;
+    };
     // Handle 128-bit SIMD load/store with immediate offset (STR/LDR Q-register).
     if (args.size == Decoder::SimdLoadStoreSize::k128bit) {
       SimdRegister xmm = AllocTempSimdReg();
       if (!success()) { return; }
+      auto* recovery = make_recovery();
 
       int32_t offset = args.offset;
       if (args.is_store) {
         // Load from ThreadState SIMD register, then store to memory.
         int32_t vreg_offset = VRegOffset(args.rt);
         as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
+        as_.SetRecoveryPoint(recovery);
         as_.Movdqu({.base = base, .disp = offset}, xmm);
       } else {
         // Load from memory, store to ThreadState SIMD register.
+        as_.SetRecoveryPoint(recovery);
         as_.Movdqu(xmm, {.base = base, .disp = offset});
         StoreFpResult(args.rt, xmm, 16);
       }
@@ -1299,13 +1307,16 @@
     if (args.size == Decoder::SimdLoadStoreSize::k64bit) {
       SimdRegister xmm = AllocTempSimdReg();
       if (!success()) { return; }
+      auto* recovery = make_recovery();
 
       int32_t offset = args.offset;
       if (args.is_store) {
         int32_t vreg_offset = VRegOffset(args.rt);
         as_.Movq(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
+        as_.SetRecoveryPoint(recovery);
         as_.Movq({.base = base, .disp = offset}, xmm);
       } else {
+        as_.SetRecoveryPoint(recovery);
         as_.Movq(xmm, {.base = base, .disp = offset});
         StoreFpResult(args.rt, xmm, 8);
       }
@@ -1320,12 +1331,16 @@
           Undefined();
           return;
         }
+        auto* recovery = make_recovery();
         as_.Movl(tmp, {.base = Assembler::rbp, .disp = VRegOffset(args.rt)});
+        as_.SetRecoveryPoint(recovery);
         as_.Movl({.base = base, .disp = offset}, tmp);
       } else {
         // Load before committing Vt. A fault must leave its old value intact.
         SimdRegister xmm = AllocTempSimdReg();
         if (!success()) { return; }
+        auto* recovery = make_recovery();
+        as_.SetRecoveryPoint(recovery);
         as_.Movss(xmm, {.base = base, .disp = offset});
         StoreFpResult(args.rt, xmm, 4);
       }
@@ -1339,15 +1354,18 @@
       int32_t offset = args.offset;
       int32_t vreg_offset = VRegOffset(args.rt);
       if (args.is_store) {
+        auto* recovery = make_recovery();
         as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
+        as_.SetRecoveryPoint(recovery);
         as_.Movw({.base = base, .disp = offset}, tmp);
       } else {
         SimdRegister xmm = AllocTempSimdReg();
         if (!success()) { return; }
-        as_.Pxor(xmm, xmm);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+        auto* recovery = make_recovery();
+        as_.SetRecoveryPoint(recovery);
         as_.Movzxwl(tmp, {.base = base, .disp = offset});
-        as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
+        as_.Movd(xmm, tmp);
+        StoreVReg(args.rt, xmm);
       }
       return;
     }
@@ -1359,15 +1377,18 @@
       int32_t offset = args.offset;
       int32_t vreg_offset = VRegOffset(args.rt);
       if (args.is_store) {
+        auto* recovery = make_recovery();
         as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
+        as_.SetRecoveryPoint(recovery);
         as_.Movb({.base = base, .disp = offset}, tmp);
       } else {
         SimdRegister xmm = AllocTempSimdReg();
         if (!success()) { return; }
-        as_.Pxor(xmm, xmm);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
+        auto* recovery = make_recovery();
+        as_.SetRecoveryPoint(recovery);
         as_.Movzxbl(tmp, {.base = base, .disp = offset});
-        as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
+        as_.Movd(xmm, tmp);
+        StoreVReg(args.rt, xmm);
       }
       return;
     }
@@ -1378,21 +1399,32 @@
     NonRaisingSimdScope non_raising(this);
     // apply TBI mask before using addr as memory operand.
     addr = ApplyTbi(addr);
+    // Either access resumes at the same guest PC, before writeback.
+    auto make_recovery = [&]() {
+      auto* label = as_.MakeLabel();
+      AddRecoveryExit(label);
+      return label;
+    };
     // Handle 128-bit pair store/load (STP/LDP q-register).
     if (args.size == Decoder::SimdLoadStoreSize::k128bit) {
       SimdRegister xmm1 = AllocTempSimdReg();
       SimdRegister xmm2 = AllocTempSimdReg();
       if (!success()) { return; }
+      auto* recovery = make_recovery();
 
       if (args.is_store) {
         int32_t vreg1_off = VRegOffset(args.rt1);
         int32_t vreg2_off = VRegOffset(args.rt2);
         as_.Movdqu(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
         as_.Movdqu(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+        as_.SetRecoveryPoint(recovery);
         as_.Movdqu({.base = addr, .disp = 0}, xmm1);
+        as_.SetRecoveryPoint(recovery);
         as_.Movdqu({.base = addr, .disp = 16}, xmm2);
       } else {
+        as_.SetRecoveryPoint(recovery);
         as_.Movdqu(xmm1, {.base = addr, .disp = 0});
+        as_.SetRecoveryPoint(recovery);
         as_.Movdqu(xmm2, {.base = addr, .disp = 16});
         int32_t vreg1_off = VRegOffset(args.rt1);
         int32_t vreg2_off = VRegOffset(args.rt2);
@@ -1411,6 +1443,7 @@
       SimdRegister xmm1 = AllocTempSimdReg();
       SimdRegister xmm2 = AllocTempSimdReg();
       if (!success()) { return; }
+      auto* recovery = make_recovery();
       int32_t vreg1_off = VRegOffset(args.rt1);
       int32_t vreg2_off = VRegOffset(args.rt2);
       const int32_t element_size =
@@ -1419,10 +1452,14 @@
         if (args.is_store) {
           as_.Movsd(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
           as_.Movsd(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+          as_.SetRecoveryPoint(recovery);
           as_.Movsd({.base = addr, .disp = 0}, xmm1);
+          as_.SetRecoveryPoint(recovery);
           as_.Movsd({.base = addr, .disp = element_size}, xmm2);
         } else {
+          as_.SetRecoveryPoint(recovery);
           as_.Movsd(xmm1, {.base = addr, .disp = 0});  // zero-extends upper 64
+          as_.SetRecoveryPoint(recovery);
           as_.Movsd(xmm2, {.base = addr, .disp = element_size});
           as_.Movdqu({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
           as_.Movdqu({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
@@ -1431,10 +1468,14 @@
         if (args.is_store) {
           as_.Movss(xmm1, {.base = Assembler::rbp, .disp = vreg1_off});
           as_.Movss(xmm2, {.base = Assembler::rbp, .disp = vreg2_off});
+          as_.SetRecoveryPoint(recovery);
           as_.Movss({.base = addr, .disp = 0}, xmm1);
+          as_.SetRecoveryPoint(recovery);
           as_.Movss({.base = addr, .disp = element_size}, xmm2);
         } else {
+          as_.SetRecoveryPoint(recovery);
           as_.Movss(xmm1, {.base = addr, .disp = 0});  // zero-extends upper 96
+          as_.SetRecoveryPoint(recovery);
           as_.Movss(xmm2, {.base = addr, .disp = element_size});
           as_.Movdqu({.base = Assembler::rbp, .disp = vreg1_off}, xmm1);
           as_.Movdqu({.base = Assembler::rbp, .disp = vreg2_off}, xmm2);
@@ -1460,63 +1501,8 @@
       as_.Shlq(addr, static_cast<int8_t>(args.shift_amount));
     }
     as_.Addq(addr, base);
-    // apply TBI mask (top byte ignored on ARM64).
-    as_.Shlq(addr, static_cast<int8_t>(8));
-    as_.Shrq(addr, static_cast<int8_t>(8));
-
-    int32_t vreg_offset = VRegOffset(args.rt);
-
-    if (args.size == Decoder::SimdLoadStoreSize::k128bit) {
-      SimdRegister xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-      if (args.is_store) {
-        as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
-        as_.Movdqu({.base = addr, .disp = 0}, xmm);
-      } else {
-        as_.Movdqu(xmm, {.base = addr, .disp = 0});
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
-      }
-    } else if (args.size == Decoder::SimdLoadStoreSize::k64bit) {
-      SimdRegister xmm = AllocTempSimdReg();
-      if (!success()) { return; }
-      if (args.is_store) {
-        as_.Movq(xmm, {.base = Assembler::rbp, .disp = vreg_offset});
-        as_.Movq({.base = addr, .disp = 0}, xmm);
-      } else {
-        as_.Pxor(xmm, xmm);
-        as_.Movq(xmm, {.base = addr, .disp = 0});
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
-      }
-    } else {
-      // 8-bit, 16-bit, 32-bit: use GP register for transfer
-      Register tmp = AllocTempReg();
-      if (tmp == no_register) { Undefined(); return; }
-      if (args.is_store) {
-        as_.Movl(tmp, {.base = Assembler::rbp, .disp = vreg_offset});
-        if (args.size == Decoder::SimdLoadStoreSize::k8bit) {
-          as_.Movb({.base = addr, .disp = 0}, tmp);
-        } else if (args.size == Decoder::SimdLoadStoreSize::k16bit) {
-          as_.Movw({.base = addr, .disp = 0}, tmp);
-        } else {  // k32bit
-          as_.Movl({.base = addr, .disp = 0}, tmp);
-        }
-      } else {
-        // Zero the full 128-bit SIMD register first
-        SimdRegister xmm = AllocTempSimdReg();
-        if (!success()) { return; }
-        as_.Pxor(xmm, xmm);
-        as_.Movdqu({.base = Assembler::rbp, .disp = vreg_offset}, xmm);
-        // Load only the relevant bytes
-        if (args.size == Decoder::SimdLoadStoreSize::k8bit) {
-          as_.Movzxbl(tmp, {.base = addr, .disp = 0});
-        } else if (args.size == Decoder::SimdLoadStoreSize::k16bit) {
-          as_.Movzxwl(tmp, {.base = addr, .disp = 0});
-        } else {  // k32bit
-          as_.Movl(tmp, {.base = addr, .disp = 0});
-        }
-        as_.Movl({.base = Assembler::rbp, .disp = vreg_offset}, tmp);
-      }
-    }
-    return;
+    SimdLoadStoreImm(
+        {.rt = args.rt, .rn = args.rn, .offset = 0, .size = args.size, .is_store = args.is_store},
+        addr);
   }
 

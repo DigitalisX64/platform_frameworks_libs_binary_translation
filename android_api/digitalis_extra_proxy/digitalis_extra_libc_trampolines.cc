@@ -41,6 +41,7 @@
 #include "berberis/guest_abi/function_wrappers.h"
 #include "berberis/guest_abi/guest_params.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"  // ToHostPthread
+#include "berberis/guest_os_primitives/scoped_pending_signals.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/proxy_loader/proxy_library_builder.h"
 
@@ -48,6 +49,28 @@
 
 namespace berberis {
 namespace {
+
+// A fault in host libc has no generated-code recovery PC. Let the guest
+// handler resolve it synchronously, so returning retries the host access.
+// Limit this to leaf operations on guest buffers.
+void DoMemoryOperation(HostCode callee, ThreadState* state) {
+  const auto* chain = static_cast<const ChainedTrampoline*>(callee);
+  ScopedPendingSignalsDisabler deliver_immediately(state->thread);
+  chain->marshal_and_call(chain->thunk, state);
+}
+
+template <typename Signature>
+void DoExtraMemoryOperation(HostCode callee, ThreadState* state) {
+  ScopedPendingSignalsDisabler deliver_immediately(state->thread);
+  GetTrampolineFunc<Signature>()(callee, state);
+}
+
+// The primary memcmp trampoline narrows the byte count to int32_t.
+// Marshal the full LP64 size_t when calling the resolved libc function.
+void DoMemcmp(HostCode callee, ThreadState* state) {
+  const auto* chain = static_cast<const ChainedTrampoline*>(callee);
+  DoExtraMemoryOperation<int(const void*, const void*, size_t)>(chain->thunk, state);
+}
 
 // Pointer-only signatures use `void*` so the trampoline doesn't unpack the
 // pointee — the proxy machinery passes pointers through verbatim, which is
@@ -62,40 +85,34 @@ namespace {
 const KnownTrampoline kDigitalisExtraLibcTrampolines[] = {
     // --- Math classification wrappers (double / float; long-double variants
     // intentionally skipped due to arm64 128-bit vs x86_64 80-bit ABI gap).
-    {"isnan", GetTrampolineFunc<auto(double) -> int32_t>(), nullptr},
-    {"isnanf", GetTrampolineFunc<auto(float) -> int32_t>(), nullptr},
-    {"isinf", GetTrampolineFunc<auto(double) -> int32_t>(), nullptr},
-    {"isinff", GetTrampolineFunc<auto(float) -> int32_t>(), nullptr},
-    {"isfinite", GetTrampolineFunc<auto(double) -> int32_t>(), nullptr},
-    {"isfinitef", GetTrampolineFunc<auto(float) -> int32_t>(), nullptr},
-    {"isnormal", GetTrampolineFunc<auto(double) -> int32_t>(), nullptr},
-    {"isnormalf", GetTrampolineFunc<auto(float) -> int32_t>(), nullptr},
-    {"__fpclassify", GetTrampolineFunc<auto(double) -> int32_t>(), nullptr},
+    {"isnan", GetTrampolineFunc<auto(double)->int32_t>(), nullptr},
+    {"isnanf", GetTrampolineFunc<auto(float)->int32_t>(), nullptr},
+    {"isinf", GetTrampolineFunc<auto(double)->int32_t>(), nullptr},
+    {"isinff", GetTrampolineFunc<auto(float)->int32_t>(), nullptr},
+    {"isfinite", GetTrampolineFunc<auto(double)->int32_t>(), nullptr},
+    {"isfinitef", GetTrampolineFunc<auto(float)->int32_t>(), nullptr},
+    {"isnormal", GetTrampolineFunc<auto(double)->int32_t>(), nullptr},
+    {"isnormalf", GetTrampolineFunc<auto(float)->int32_t>(), nullptr},
+    {"__fpclassify", GetTrampolineFunc<auto(double)->int32_t>(), nullptr},
 
     // --- Memory primitives (existing trampolines cover memchr/memcpy/memset;
     // these are the remaining ones from the audit). _chk variants take an
     // extra trailing destination-size argument.
-    {"memrchr", GetTrampolineFunc<auto(void*, int32_t, size_t) -> void*>(), nullptr},
-    {"__memcpy_chk",
-     GetTrampolineFunc<auto(void*, void*, size_t, size_t) -> void*>(),
-     nullptr},
-    {"__memset_chk",
-     GetTrampolineFunc<auto(void*, int32_t, size_t, size_t) -> void*>(),
-     nullptr},
+    {"memrchr", DoExtraMemoryOperation<auto(void*, int32_t, size_t)->void*>, nullptr},
+    {"__memcpy_chk", DoExtraMemoryOperation<auto(void*, void*, size_t, size_t)->void*>, nullptr},
+    {"__memset_chk", DoExtraMemoryOperation<auto(void*, int32_t, size_t, size_t)->void*>, nullptr},
 
     // --- String primitives.
-    {"strchrnul", GetTrampolineFunc<auto(void*, int32_t) -> void*>(), nullptr},
-    {"stpcpy", GetTrampolineFunc<auto(void*, void*) -> void*>(), nullptr},
+    {"strchrnul", DoExtraMemoryOperation<auto(void*, int32_t)->void*>, nullptr},
+    {"stpcpy", DoExtraMemoryOperation<auto(void*, void*)->void*>, nullptr},
 
     // --- Misc POSIX (no struct unpacking needed: opaque pointers + ints).
     // ftell returns long (int64_t on LP64).
-    {"ftell", GetTrampolineFunc<auto(void*) -> int64_t>(), nullptr},
-    {"lockf", GetTrampolineFunc<auto(int32_t, int32_t, int64_t) -> int32_t>(), nullptr},
-    {"prlimit",
-     GetTrampolineFunc<auto(int32_t, int32_t, void*, void*) -> int32_t>(),
-     nullptr},
+    {"ftell", GetTrampolineFunc<auto(void*)->int64_t>(), nullptr},
+    {"lockf", GetTrampolineFunc<auto(int32_t, int32_t, int64_t)->int32_t>(), nullptr},
+    {"prlimit", GetTrampolineFunc<auto(int32_t, int32_t, void*, void*)->int32_t>(), nullptr},
     {"pselect",
-     GetTrampolineFunc<auto(int32_t, void*, void*, void*, void*, void*) -> int32_t>(),
+     GetTrampolineFunc<auto(int32_t, void*, void*, void*, void*, void*)->int32_t>(),
      nullptr},
 
     // --- LFS-64 aliases. On LP64 (both arm64 and x86_64), these are
@@ -103,26 +120,24 @@ const KnownTrampoline kDigitalisExtraLibcTrampolines[] = {
     // both names but the underlying implementations are identical. Pass
     // through to the host's equivalent symbol via dlsym (which will resolve
     // them as the same address).
-    {"stat64", GetTrampolineFunc<auto(void*, void*) -> int32_t>(), nullptr},
-    {"lstat64", GetTrampolineFunc<auto(void*, void*) -> int32_t>(), nullptr},
-    {"fstatfs64", GetTrampolineFunc<auto(int32_t, void*) -> int32_t>(), nullptr},
-    {"fstatvfs64", GetTrampolineFunc<auto(int32_t, void*) -> int32_t>(), nullptr},
-    {"statfs64", GetTrampolineFunc<auto(void*, void*) -> int32_t>(), nullptr},
-    {"statvfs64", GetTrampolineFunc<auto(void*, void*) -> int32_t>(), nullptr},
-    {"ftruncate64", GetTrampolineFunc<auto(int32_t, int64_t) -> int32_t>(), nullptr},
-    {"truncate64", GetTrampolineFunc<auto(void*, int64_t) -> int32_t>(), nullptr},
-    {"getrlimit64", GetTrampolineFunc<auto(int32_t, void*) -> int32_t>(), nullptr},
-    {"setrlimit64", GetTrampolineFunc<auto(int32_t, void*) -> int32_t>(), nullptr},
-    {"sendfile64",
-     GetTrampolineFunc<auto(int32_t, int32_t, void*, size_t) -> int64_t>(),
-     nullptr},
-    {"creat64", GetTrampolineFunc<auto(void*, uint32_t) -> int32_t>(), nullptr},
-    {"alphasort64", GetTrampolineFunc<auto(void*, void*) -> int32_t>(), nullptr},
+    {"stat64", GetTrampolineFunc<auto(void*, void*)->int32_t>(), nullptr},
+    {"lstat64", GetTrampolineFunc<auto(void*, void*)->int32_t>(), nullptr},
+    {"fstatfs64", GetTrampolineFunc<auto(int32_t, void*)->int32_t>(), nullptr},
+    {"fstatvfs64", GetTrampolineFunc<auto(int32_t, void*)->int32_t>(), nullptr},
+    {"statfs64", GetTrampolineFunc<auto(void*, void*)->int32_t>(), nullptr},
+    {"statvfs64", GetTrampolineFunc<auto(void*, void*)->int32_t>(), nullptr},
+    {"ftruncate64", GetTrampolineFunc<auto(int32_t, int64_t)->int32_t>(), nullptr},
+    {"truncate64", GetTrampolineFunc<auto(void*, int64_t)->int32_t>(), nullptr},
+    {"getrlimit64", GetTrampolineFunc<auto(int32_t, void*)->int32_t>(), nullptr},
+    {"setrlimit64", GetTrampolineFunc<auto(int32_t, void*)->int32_t>(), nullptr},
+    {"sendfile64", GetTrampolineFunc<auto(int32_t, int32_t, void*, size_t)->int64_t>(), nullptr},
+    {"creat64", GetTrampolineFunc<auto(void*, uint32_t)->int32_t>(), nullptr},
+    {"alphasort64", GetTrampolineFunc<auto(void*, void*)->int32_t>(), nullptr},
 
     // --- mmap64 takes (addr, length, prot, flags, fd, offset). LP64 off_t
     // is 64 bits, identical to off64_t.
     {"mmap64",
-     GetTrampolineFunc<auto(void*, size_t, int32_t, int32_t, int32_t, int64_t) -> void*>(),
+     GetTrampolineFunc<auto(void*, size_t, int32_t, int32_t, int32_t, int64_t)->void*>(),
      nullptr},
 };
 
@@ -151,7 +166,12 @@ void DoHostPthreadArgAndRelease(HostCode callee, ThreadState* state) {
   }
 }
 
-const KnownTrampoline kDigitalisLibcPthreadOverrides[] = {
+const KnownTrampoline kDigitalisLibcOverrides[] = {
+    {"memchr", DoMemoryOperation, nullptr},
+    {"memcmp", DoMemcmp, nullptr},
+    {"memcpy", DoMemoryOperation, nullptr},
+    {"memset", DoMemoryOperation, nullptr},
+    {"strlen", DoMemoryOperation, nullptr},
     {"pthread_detach", DoHostPthreadArgAndRelease, nullptr},
     {"pthread_getattr_np", DoHostPthreadArg, nullptr},
     {"pthread_getcpuclockid", DoHostPthreadArg, nullptr},
@@ -166,7 +186,7 @@ const KnownTrampoline kDigitalisLibcPthreadOverrides[] = {
     {"pthread_sigqueue", DoHostPthreadArg, nullptr},
 };
 
-REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("libc.so", kDigitalisLibcPthreadOverrides)
+REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("libc.so", kDigitalisLibcOverrides)
 
 }  // namespace
 }  // namespace berberis
