@@ -25,6 +25,8 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
+#include <mutex>
 #endif
 // endregion
 
@@ -38,6 +40,8 @@
 
 // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/base/forever_alloc.h"
+
 // Full CPUState definition — DoGracefulBadTrampoline writes the guest return
 // register (x0) directly. arm64-guarded so the guest-agnostic proxy loader
 // (riscv64/arm) keeps only the opaque forward declaration.
@@ -143,33 +147,22 @@ const KnownTrampoline* FindExtraTrampolineOverride(const char* library_name, con
 }
 
 // Storage for the {primary marshal, primary thunk} chains handed to override
-// trampolines as their callee. One slot per overridden symbol per proxy-library
-// load; proxy libraries load once per process, so a small fixed pool suffices.
-// Slots are never freed — the installed trampoline references them for the
-// process lifetime.
-constexpr size_t kMaxChainedOverrides = 16;
-ChainedTrampoline g_chained_overrides[kMaxChainedOverrides];
-size_t g_num_chained_overrides = 0;
-
+// trampolines as their callee. Slots are never freed -- installed trampolines
+// keep raw pointers to them for the process lifetime.
 ChainedTrampoline* AllocChainedOverride(TrampolineFunc marshal_and_call, void* thunk) {
+  static auto* g_mutex = NewForever<std::mutex>();
+  static auto* g_chained_overrides = NewForever<std::deque<ChainedTrampoline>>();
+  std::lock_guard<std::mutex> guard(*g_mutex);
   // Reuse an identical chain: a symbol can be re-intercepted once per guest
   // linker namespace (Chromium creates many), always with the same resolved
   // primary, and must not consume a fresh slot each time.
-  for (size_t i = 0; i < g_num_chained_overrides; ++i) {
-    if (g_chained_overrides[i].marshal_and_call == marshal_and_call &&
-        g_chained_overrides[i].thunk == thunk) {
-      return &g_chained_overrides[i];
+  for (ChainedTrampoline& chain : *g_chained_overrides) {
+    if (chain.marshal_and_call == marshal_and_call && chain.thunk == thunk) {
+      return &chain;
     }
   }
-  if (g_num_chained_overrides >= kMaxChainedOverrides) {
-    TRACE("ProxyLibraryBuilder: chained-override pool full (%zu); override dropped",
-          g_num_chained_overrides);
-    return nullptr;
-  }
-  ChainedTrampoline* chain = &g_chained_overrides[g_num_chained_overrides++];
-  chain->marshal_and_call = marshal_and_call;
-  chain->thunk = thunk;
-  return chain;
+  g_chained_overrides->push_back({marshal_and_call, thunk});
+  return &g_chained_overrides->back();
 }
 
 // Current protection (PROT_* mask) of the mapping containing `addr`, or -1 if
@@ -321,13 +314,9 @@ void ProxyLibraryBuilder::InterceptSymbol(GuestAddr guest_addr, const char* name
         if (const KnownTrampoline* override_entry =
                 FindExtraTrampolineOverride(library_name_, name);
             override_entry != nullptr) {
-          if (ChainedTrampoline* chain =
-                  AllocChainedOverride(function.marshal_and_call, thunk);
-              chain != nullptr) {
-            MakeTrampolineCallable(
-                guest_addr, false, override_entry->marshal_and_call, chain, name);
-            return;
-          }
+          ChainedTrampoline* chain = AllocChainedOverride(function.marshal_and_call, thunk);
+          MakeTrampolineCallable(guest_addr, false, override_entry->marshal_and_call, chain, name);
+          return;
         }
 #endif  // NATIVE_BRIDGE_GUEST_ARCH_ARM64
         // endregion

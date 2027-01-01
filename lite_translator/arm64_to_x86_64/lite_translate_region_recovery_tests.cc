@@ -179,6 +179,63 @@ TEST_F(Arm64LiteRecoveryTest, FaultingStoreExitsWithModifiedRegistersFlushed) {
   EXPECT_EQ(state_.cpu.x[2], 2u);
 }
 
+TEST_F(Arm64LiteRecoveryTest, SimdAccessPreservesStateOnFault) {
+  static constexpr uint32_t cases[][2] = {
+      {kAddX1X1Imm1, 0x3d800002},  // str q2, [x0]
+      {kAddX1X1Imm1, 0x7d400002},  // ldr h2, [x0]
+      {kAddX1X1Imm1, 0x3c646802},  // ldr b2, [x0, x4]
+      {kAddX1X1Imm1, 0xfc246802},  // str d2, [x0, x4]
+  };
+  for (const auto& code : cases) {
+    SCOPED_TRACE(code[1]);
+    HostCode host_code = Translate(code);
+    state_.cpu.x[0] = kFaultingAddr;
+    state_.cpu.x[1] = 41;
+    state_.cpu.x[4] = 0;
+    state_.cpu.v[2] = ~__uint128_t{0};
+    RunUntil(host_code, ToGuestAddr(&code[1]));
+    ASSERT_NE(g_recovery_rip, 0u);
+    EXPECT_EQ(state_.cpu.x[1], 42u);
+    EXPECT_EQ(state_.cpu.v[2], ~__uint128_t{0});
+  }
+}
+
+TEST_F(Arm64LiteRecoveryTest, SimdAccessAcrossPagesFaultsBeforeWriteback) {
+  ScopedMmap pages(2 * kPageSize);
+  auto* guard = static_cast<uint8_t*>(pages.data()) + kPageSize;
+  MprotectOrDie(guard, kPageSize, PROT_NONE);
+  static constexpr uint32_t cases[][2] = {
+      {kAddX1X1Imm1, 0xac810c02},  // stp q2, q3, [x0], #32
+      {kAddX1X1Imm1, 0xacc10c02},  // ldp q2, q3, [x0], #32
+      {kAddX1X1Imm1, 0x4c9fa002},  // st1 {v2.16b, v3.16b}, [x0], #32
+      {kAddX1X1Imm1, 0x4cdfa002},  // ld1 {v2.16b, v3.16b}, [x0], #32
+      {kAddX1X1Imm1, 0x4c9f8002},  // st2 {v2.16b, v3.16b}, [x0], #32
+      {kAddX1X1Imm1, 0x4cdf8002},  // ld2 {v2.16b, v3.16b}, [x0], #32
+  };
+  for (const auto& code : cases) {
+    SCOPED_TRACE(code[1]);
+    HostCode host_code = Translate(code);
+    const __uint128_t kV2Init = (__uint128_t{0x1111222233334444ULL} << 64) | 0x5555666677778888ULL;
+    const __uint128_t kV3Init = (__uint128_t{0x9999aaaabbbbccccULL} << 64) | 0xddddeeeeffff0001ULL;
+    // At offset 31, LD2 reads all even bytes before the last odd byte faults.
+    for (int offset : {0, 16, 31}) {
+      SCOPED_TRACE(offset);
+      // A prior store may have left the initial vector values in the readable page.
+      std::memset(guard - 32, 0xa5, 32);
+      state_.cpu.x[0] = ToGuestAddr(guard - offset);
+      state_.cpu.x[1] = 41;
+      state_.cpu.v[2] = kV2Init;
+      state_.cpu.v[3] = kV3Init;
+      RunUntil(host_code, ToGuestAddr(&code[1]));
+      ASSERT_NE(g_recovery_rip, 0u);
+      EXPECT_EQ(state_.cpu.x[0], ToGuestAddr(guard - offset));
+      EXPECT_EQ(state_.cpu.x[1], 42u);
+      EXPECT_EQ(state_.cpu.v[2], kV2Init);
+      EXPECT_EQ(state_.cpu.v[3], kV3Init);
+    }
+  }
+}
+
 TEST_F(Arm64LiteRecoveryTest, TaggedPairFaultsAtEitherAccessBeforeWriteback) {
   ScopedMmap pages(2 * kPageSize);
   auto* guard = static_cast<uint8_t*>(pages.data()) + kPageSize;

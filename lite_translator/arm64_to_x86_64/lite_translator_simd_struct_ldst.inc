@@ -61,12 +61,28 @@
       Register ibase = ApplyTbi(ibase_orig);
       if (ibase == no_register) { Undefined(); return; }
 
-      SimdRegister xmm = AllocTempSimdReg();
+      SimdRegister regs[4] = {
+          no_simd_register, no_simd_register, no_simd_register, no_simd_register};
+      if (is_store) {
+        regs[0] = AllocTempSimdReg();
+      } else {
+        // Buffer every loaded register in temp XMMs so a fault on any access
+        // leaves all guest vector registers and the base untouched.
+        for (uint8_t r = 0; r < num_regs; r++) {
+          regs[r] = AllocTempSimdReg();
+        }
+      }
       if (!success()) { return; }
+
+      // Register the recovery exit only after all early returns so every
+      // deferred stub has a bound recovery point.
+      auto* recovery = as_.MakeLabel();
+      AddRecoveryExit(recovery);
 
       for (uint8_t r = 0; r < num_regs; r++) {
         const uint8_t vreg = (rt + r) & 31;
         const int32_t vt_off = VRegOffset(vreg);
+        SimdRegister xmm = is_store ? regs[0] : regs[r];
         if (is_store) {
           as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = vt_off});
         } else {
@@ -76,6 +92,7 @@
           const int32_t mem_off = (l * num_regs + r) * esize;
           Assembler::Operand mem{.base = ibase, .disp = mem_off};
           const int8_t lane = static_cast<int8_t>(l);
+          as_.SetRecoveryPoint(recovery);
           if (is_store) {
             switch (esize) {
               case 1: as_.Pextrb(mem, xmm, lane); break;
@@ -92,8 +109,11 @@
             }
           }
         }
-        if (!is_store) {
-          as_.Movdqu({.base = Assembler::rbp, .disp = vt_off}, xmm);
+      }
+      if (!is_store) {
+        for (uint8_t r = 0; r < num_regs; r++) {
+          const uint8_t vreg = (rt + r) & 31;
+          as_.Movdqu({.base = Assembler::rbp, .disp = VRegOffset(vreg)}, regs[r]);
         }
       }
 
@@ -125,34 +145,55 @@
     Register base = ApplyTbi(base_orig);
     if (base == no_register) { Undefined(); return; }
 
-    SimdRegister xmm = AllocTempSimdReg();
+    SimdRegister regs[4] = {no_simd_register, no_simd_register, no_simd_register, no_simd_register};
+    if (is_store) {
+      regs[0] = AllocTempSimdReg();
+    } else {
+      // Buffer every loaded register in temp XMMs so a fault on any access
+      // leaves all guest vector registers and the base untouched.
+      for (uint8_t r = 0; r < num_regs; r++) {
+        regs[r] = AllocTempSimdReg();
+      }
+    }
     if (!success()) { return; }
+
+    auto* recovery = as_.MakeLabel();
+    AddRecoveryExit(recovery);
 
     for (uint8_t r = 0; r < num_regs; r++) {
       const uint8_t vreg = (rt + r) & 31;
       const int32_t vt_off = VRegOffset(vreg);
       const int32_t mem_off = static_cast<int32_t>(r) * vec_bytes;
       Assembler::Operand mem{.base = base, .disp = mem_off};
+      SimdRegister xmm = is_store ? regs[0] : regs[r];
 
       if (is_store) {
         if (q) {
           as_.Movdqu(xmm, {.base = Assembler::rbp, .disp = vt_off});
+          as_.SetRecoveryPoint(recovery);
           as_.Movdqu(mem, xmm);
         } else {
           // Q=0: store low 64 bits of v[vreg].
           as_.Movq(xmm, {.base = Assembler::rbp, .disp = vt_off});
+          as_.SetRecoveryPoint(recovery);
           as_.Movq(mem, xmm);
         }
       } else {
         if (q) {
+          as_.SetRecoveryPoint(recovery);
           as_.Movdqu(xmm, mem);
-          as_.Movdqu({.base = Assembler::rbp, .disp = vt_off}, xmm);
         } else {
           // Q=0: load 8 bytes and zero-extend the upper 64 of v[vreg].
           as_.Pxor(xmm, xmm);
+          as_.SetRecoveryPoint(recovery);
           as_.Movq(xmm, mem);
-          as_.Movdqu({.base = Assembler::rbp, .disp = vt_off}, xmm);
         }
+      }
+    }
+    if (!is_store) {
+      for (uint8_t r = 0; r < num_regs; r++) {
+        const uint8_t vreg = (rt + r) & 31;
+        as_.Movdqu({.base = Assembler::rbp, .disp = VRegOffset(vreg)}, regs[r]);
       }
     }
 

@@ -162,6 +162,9 @@ cc_defaults {
         arm64: {
             srcs: [
                 "arm64/cpu_features_test.cc",
+                // region digitalis
+                "arm64/libc_guard_page_test.cc",
+                // endregion
             ],
         },
     },
